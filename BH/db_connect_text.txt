@@ -1,0 +1,163 @@
+CREATE DATABASE IF NOT EXISTS `bayanihan_hub`
+  DEFAULT CHARACTER SET utf8mb4
+  COLLATE utf8mb4_unicode_ci;
+
+USE `bayanihan_hub`;
+
+-- ----------------------------------------------------------
+-- 1. TABLE: users
+-- ----------------------------------------------------------
+CREATE TABLE `users` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `first_name` varchar(100) NOT NULL,
+  `middle_name` varchar(100) DEFAULT NULL,
+  `last_name` varchar(100) NOT NULL,
+  `birth_date` date NOT NULL,
+  `gender` varchar(30) NOT NULL,
+  `phone` varchar(20) NOT NULL,
+  `email` varchar(150) NOT NULL,
+  `address` text NOT NULL,
+  `account_type` enum('Resident','Volunteer','Both','Admin') NOT NULL DEFAULT 'Resident',
+  `role` enum('user','admin') NOT NULL DEFAULT 'user',
+  `status` enum('active','inactive','suspended') NOT NULL DEFAULT 'active',
+  `password` varchar(255) NOT NULL,
+  `skills` varchar(255) DEFAULT NULL,
+  `availability` varchar(100) DEFAULT 'Flexible',
+  `profile_image` varchar(255) DEFAULT NULL,
+  `reset_token` varchar(255) DEFAULT NULL,
+  `reset_expires` datetime DEFAULT NULL,
+  `last_login` datetime DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  `emergency_contact` varchar(150) DEFAULT NULL,
+  `emergency_phone` varchar(30) DEFAULT NULL,
+  `emergency_relationship` varchar(80) DEFAULT NULL,
+  `preferred_time` varchar(50) DEFAULT NULL,
+  `volunteer_status` varchar(50) NOT NULL DEFAULT 'Available',
+  PRIMARY KEY (`id`),
+  UNIQUE KEY `email` (`email`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 2. TABLE: activities
+-- ----------------------------------------------------------
+CREATE TABLE `activities` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `title` varchar(200) NOT NULL,
+  `description` text NOT NULL,
+  `category` varchar(100) NOT NULL DEFAULT 'Community Service',
+  `location` varchar(255) NOT NULL,
+  `activity_date` date NOT NULL,
+  `start_time` time NOT NULL,
+  `end_time` time NOT NULL,
+  `slots_needed` int(11) NOT NULL DEFAULT 15,
+  `qr_code_token` varchar(100) DEFAULT NULL,
+  `status` enum('Planned','Upcoming','Ongoing','Completed','Cancelled') NOT NULL DEFAULT 'Planned',
+  `created_by` int(11) DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `qr_code_token` (`qr_code_token`),
+  KEY `created_by` (`created_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 3. TABLE: activity_participants
+-- ----------------------------------------------------------
+CREATE TABLE `activity_participants` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `activity_id` int(11) NOT NULL,
+  `user_id` int(11) NOT NULL,
+  `assignment_type` enum('Self-Joined','Admin-Assigned') NOT NULL DEFAULT 'Self-Joined',
+  `task_role` varchar(100) NOT NULL DEFAULT 'General Volunteer',
+  `assigned_by` int(11) DEFAULT NULL,
+  `status` enum('Pending','Approved','Joined','Completed','Declined','Cancelled') NOT NULL DEFAULT 'Approved',
+  `hours_rendered` decimal(5,2) NOT NULL DEFAULT 0.00,
+  `joined_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `activity_id` (`activity_id`),
+  KEY `user_id` (`user_id`),
+  KEY `assigned_by` (`assigned_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 4. TABLE: attendance_records
+-- ----------------------------------------------------------
+CREATE TABLE `attendance_records` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `activity_id` int(11) NOT NULL,
+  `user_id` int(11) NOT NULL,
+  `qr_token` varchar(100) DEFAULT NULL,
+  `scan_method` enum('QR Scan','Manual') NOT NULL DEFAULT 'QR Scan',
+  `time_in` datetime DEFAULT NULL,
+  `time_out` datetime DEFAULT NULL,
+  `total_hours` decimal(5,2) NOT NULL DEFAULT 0.00,
+  `status` enum('Present','Late','Absent','Excused') NOT NULL DEFAULT 'Present',
+  `verified_by` int(11) DEFAULT NULL,
+  `recorded_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `activity_id` (`activity_id`),
+  KEY `user_id` (`user_id`),
+  KEY `verified_by` (`verified_by`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 5. TABLE: assistance_requests
+-- ----------------------------------------------------------
+CREATE TABLE `assistance_requests` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `reference_code` varchar(30) NOT NULL,
+  `user_id` int(11) NOT NULL,
+  `request_type` varchar(100) NOT NULL,
+  `title` varchar(200) NOT NULL,
+  `description` text NOT NULL,
+  `urgency` enum('Low','Normal','Medium','High','Emergency') NOT NULL DEFAULT 'Normal',
+  `beneficiaries_count` int(11) NOT NULL DEFAULT 1,
+  `location` varchar(255) NOT NULL,
+  `contact_number` varchar(20) DEFAULT NULL,
+  `status` enum('Pending','Approved','In Progress','Completed','Rejected','Cancelled') NOT NULL DEFAULT 'Pending',
+  `assigned_volunteer_id` int(11) DEFAULT NULL,
+  `admin_notes` text DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  `updated_at` timestamp NOT NULL DEFAULT current_timestamp() ON UPDATE current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `reference_code` (`reference_code`),
+  KEY `user_id` (`user_id`),
+  KEY `assigned_volunteer_id` (`assigned_volunteer_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 6. TABLE: notifications
+-- ----------------------------------------------------------
+CREATE TABLE `notifications` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) NOT NULL,
+  `title` varchar(200) NOT NULL,
+  `notification_type` varchar(100) NOT NULL DEFAULT 'General Announcement',
+  `delivery_method` varchar(50) NOT NULL DEFAULT 'Announcement',
+  `message` text NOT NULL,
+  `type` enum('Assistance','Volunteer','Attendance','Announcement','System') NOT NULL DEFAULT 'System',
+  `link` varchar(255) DEFAULT NULL,
+  `is_read` tinyint(1) NOT NULL DEFAULT 0,
+  `email_sent` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- ----------------------------------------------------------
+-- 7. TABLE: activity_logs
+-- ----------------------------------------------------------
+CREATE TABLE `activity_logs` (
+  `id` int(11) NOT NULL AUTO_INCREMENT,
+  `user_id` int(11) DEFAULT NULL,
+  `user_role` varchar(20) NOT NULL DEFAULT 'user',
+  `module` varchar(100) NOT NULL DEFAULT 'System',
+  `action` varchar(150) NOT NULL,
+  `details` text DEFAULT NULL,
+  `ip_address` varchar(45) DEFAULT '127.0.0.1',
+  `created_at` timestamp NOT NULL DEFAULT current_timestamp(),
+  PRIMARY KEY (`id`),
+  KEY `user_id` (`user_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
