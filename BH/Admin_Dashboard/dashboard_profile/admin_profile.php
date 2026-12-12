@@ -1,14 +1,16 @@
 <?php
 session_start();
+date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -19,12 +21,12 @@ $messageType = '';
 
 // 2. HANDLE PROFILE UPDATE FORM SUBMISSION
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $firstName       = trim($_POST['first_name'] ?? '');
-    $middleName      = trim($_POST['middle_name'] ?? '');
-    $lastName        = trim($_POST['last_name'] ?? '');
+    $firstName       = trim(preg_replace('/\s+/', ' ', $_POST['first_name'] ?? ''));
+    $middleName      = trim(preg_replace('/\s+/', ' ', $_POST['middle_name'] ?? ''));
+    $lastName        = trim(preg_replace('/\s+/', ' ', $_POST['last_name'] ?? ''));
     $email           = trim($_POST['email'] ?? '');
-    $phone           = trim($_POST['phone'] ?? '');
-    $address         = trim($_POST['address'] ?? '');
+    $phone           = trim(preg_replace('/[\s\-]+/', '', $_POST['phone'] ?? ''));
+    $address         = trim(preg_replace('/\s+/', ' ', $_POST['address'] ?? ''));
     $currentPassword = $_POST['current_password'] ?? '';
     $newPassword     = $_POST['new_password'] ?? '';
     $confirmPassword = $_POST['confirm_password'] ?? '';
@@ -34,6 +36,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $messageType = 'error';
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $message = 'Please enter a valid email address.';
+        $messageType = 'error';
+    } elseif ($phone !== '' && !preg_match('/^(09\d{9}|\+639\d{9})$/', $phone)) {
+        $message = 'Please enter a valid Philippine mobile number (e.g., 09XXXXXXXXX or +639XXXXXXXXX).';
         $messageType = 'error';
     } else {
         // Check if email is already taken by another user
@@ -60,6 +65,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $passwordError = 'New password must be at least 8 characters long.';
                 } elseif ($newPassword !== $confirmPassword) {
                     $passwordError = 'New password and confirmation do not match.';
+                } elseif ($newPassword === $currentPassword) {
+                    $passwordError = 'New password must be different from your current password.';
                 } else {
                     $pwdStmt = $conn->prepare("SELECT password FROM users WHERE id = ? LIMIT 1");
                     $pwdStmt->bind_param("i", $adminId);
@@ -115,6 +122,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
 
                 if ($updateStmt->execute()) {
+                    $updateStmt->close();
                     $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName])));
                     $_SESSION['user_name']  = $fullName;
                     $_SESSION['user_email'] = $email;
@@ -135,17 +143,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         // Ignore if activity_logs table has not been created yet
                     }
 
-                    $message = $updatePasswordHash !== null
-                        ? 'Your profile details and password have been updated.'
-                        : 'Your profile details have been updated successfully.';
-                    $messageType = 'success';
+                    $msgFlag = $updatePasswordHash !== null ? 'updated_pwd' : 'updated';
+                    header("Location: admin_profile.php?msg=" . $msgFlag);
+                    exit;
                 } else {
                     $message = 'Unable to update profile right now. Please try again.';
                     $messageType = 'error';
+                    $updateStmt->close();
                 }
-                $updateStmt->close();
             }
         }
+    }
+}
+
+if (isset($_GET['msg'])) {
+    if ($_GET['msg'] === 'updated_pwd') {
+        $message = 'Your profile details and password have been updated.';
+        $messageType = 'success';
+    } elseif ($_GET['msg'] === 'updated') {
+        $message = 'Your profile details have been updated successfully.';
+        $messageType = 'success';
     }
 }
 
@@ -314,52 +331,52 @@ $adminInitial = strtoupper(substr($adminDisplayName, 0, 1)) ?: 'A';
             <div class="profile-grid">
                 <div class="form-group">
                     <label for="first_name">First Name</label>
-                    <input type="text" id="first_name" name="first_name" value="<?php echo htmlspecialchars($adminData['first_name'] ?? ''); ?>" required maxlength="100">
+                    <input type="text" id="first_name" name="first_name" value="<?php echo htmlspecialchars($_POST['first_name'] ?? ($adminData['first_name'] ?? '')); ?>" required maxlength="100">
                 </div>
 
                 <div class="form-group">
                     <label for="middle_name">Middle Name</label>
-                    <input type="text" id="middle_name" name="middle_name" value="<?php echo htmlspecialchars($adminData['middle_name'] ?? ''); ?>" maxlength="100">
+                    <input type="text" id="middle_name" name="middle_name" value="<?php echo htmlspecialchars($_POST['middle_name'] ?? ($adminData['middle_name'] ?? '')); ?>" maxlength="100">
                 </div>
 
                 <div class="form-group">
                     <label for="last_name">Last Name</label>
-                    <input type="text" id="last_name" name="last_name" value="<?php echo htmlspecialchars($adminData['last_name'] ?? ''); ?>" required maxlength="100">
+                    <input type="text" id="last_name" name="last_name" value="<?php echo htmlspecialchars($_POST['last_name'] ?? ($adminData['last_name'] ?? '')); ?>" required maxlength="100">
                 </div>
 
                 <div class="form-group">
                     <label for="email">Email Address</label>
-                    <input type="email" id="email" name="email" value="<?php echo htmlspecialchars($adminData['email'] ?? ''); ?>" required maxlength="150">
+                    <input type="email" id="email" name="email" value="<?php echo htmlspecialchars($_POST['email'] ?? ($adminData['email'] ?? '')); ?>" required maxlength="150">
                 </div>
 
                 <div class="form-group">
                     <label for="phone">Contact Number</label>
-                    <input type="tel" id="phone" name="phone" value="<?php echo htmlspecialchars($adminData['phone'] ?? ''); ?>" placeholder="09XXXXXXXXX" maxlength="30">
+                    <input type="tel" id="phone" name="phone" value="<?php echo htmlspecialchars($_POST['phone'] ?? ($adminData['phone'] ?? '')); ?>" placeholder="09XXXXXXXXX" maxlength="20">
                 </div>
 
                 <div class="form-group">
                     <label for="accountRole">Account Role</label>
-                    <input type="text" id="accountRole" value="<?php echo htmlspecialchars(ucfirst($adminData['role'] ?? 'admin')); ?>" readonly>
+                    <input type="text" id="accountRole" value="Admin" readonly>
                 </div>
 
                 <div class="form-group full">
                     <label for="address">Address</label>
-                    <input type="text" id="address" name="address" value="<?php echo htmlspecialchars($adminData['address'] ?? ''); ?>" maxlength="255">
+                    <input type="text" id="address" name="address" value="<?php echo htmlspecialchars($_POST['address'] ?? ($adminData['address'] ?? '')); ?>" maxlength="255">
                 </div>
 
                 <div class="form-group">
                     <label for="current_password">Current Password (Optional)</label>
-                    <input type="password" id="current_password" name="current_password" placeholder="Leave blank to keep current password">
+                    <input type="password" id="current_password" name="current_password" autocomplete="new-password" placeholder="Leave blank to keep current password">
                 </div>
 
                 <div class="form-group">
                     <label for="new_password">New Password</label>
-                    <input type="password" id="new_password" name="new_password" placeholder="Minimum 8 characters">
+                    <input type="password" id="new_password" name="new_password" autocomplete="new-password" placeholder="Minimum 8 characters">
                 </div>
 
                 <div class="form-group full">
                     <label for="confirm_password">Confirm New Password</label>
-                    <input type="password" id="confirm_password" name="confirm_password" placeholder="Re-enter new password">
+                    <input type="password" id="confirm_password" name="confirm_password" autocomplete="new-password" placeholder="Re-enter new password">
                 </div>
             </div>
 

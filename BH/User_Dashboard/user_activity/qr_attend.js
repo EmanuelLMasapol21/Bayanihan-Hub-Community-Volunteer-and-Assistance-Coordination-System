@@ -9,12 +9,14 @@ const statusMessage = document.getElementById('statusMessage');
 const startButton = document.getElementById('startCamera');
 const stopButton = document.getElementById('stopCamera');
 const submitCodeButton = document.getElementById('submitCode');
+const manualCodeInput = document.getElementById('manualCode');
 
 let html5QrScanner = null;
 let scanLocked = false;
 let isSubmitting = false;
 
 function showMessage(message, type = 'info') {
+    if (!statusMessage) return;
     statusMessage.textContent = message;
     statusMessage.className = 'status-message ' + type;
 }
@@ -31,6 +33,7 @@ function escapeHTML(value) {
 
 function renderHistory() {
     const list = document.getElementById('historyList');
+    if (!list) return;
 
     if (!historyRecords.length) {
         list.innerHTML = '<p class="history-empty">No attendance records yet.</p>';
@@ -56,10 +59,10 @@ function renderHistory() {
 }
 
 function fillManualCode(code) {
-    const input = document.getElementById('manualCode');
-    if (input) {
-        input.value = code;
-        input.focus();
+    if (manualCodeInput) {
+        manualCodeInput.value = String(code || '').toUpperCase();
+        manualCodeInput.focus();
+        showMessage(`Code ${manualCodeInput.value} filled in. Press Check In to record attendance.`, 'info');
     }
 }
 
@@ -90,7 +93,7 @@ async function checkIn(rawCode, method = 'Manual') {
     }
 
     isSubmitting = true;
-    submitCodeButton.disabled = true;
+    if (submitCodeButton) submitCodeButton.disabled = true;
     showMessage('Recording attendance...', 'info');
 
     try {
@@ -129,7 +132,7 @@ async function checkIn(rawCode, method = 'Manual') {
             });
         }
 
-        document.getElementById('manualCode').value = '';
+        if (manualCodeInput) manualCodeInput.value = '';
         showMessage(result.message, 'success');
         await stopCamera();
 
@@ -137,7 +140,7 @@ async function checkIn(rawCode, method = 'Manual') {
         showMessage('Network or server error while recording attendance. Please try again.', 'error');
     } finally {
         isSubmitting = false;
-        submitCodeButton.disabled = false;
+        if (submitCodeButton) submitCodeButton.disabled = false;
     }
 }
 
@@ -190,40 +193,50 @@ async function startCamera() {
 }
 
 async function stopCamera() {
-    if (html5QrScanner) {
+    const scanner = html5QrScanner;
+    html5QrScanner = null;
+
+    if (scanner) {
         try {
-            await html5QrScanner.stop();
-            html5QrScanner.clear();
+            await scanner.stop();
+            scanner.clear();
         } catch (e) {}
-        html5QrScanner = null;
     }
 
     const readerEl = document.getElementById('qrReaderContainer');
     if (readerEl) readerEl.remove();
 
-    placeholder.style.display = 'block';
+    if (placeholder) placeholder.style.display = 'block';
     if (scanLine) scanLine.style.display = 'none';
-    startButton.disabled = false;
-    stopButton.disabled = true;
+    if (startButton) startButton.disabled = false;
+    if (stopButton) stopButton.disabled = true;
 }
 
-startButton.addEventListener('click', startCamera);
+if (startButton) {
+    startButton.addEventListener('click', startCamera);
+}
 
-stopButton.addEventListener('click', async () => {
-    await stopCamera();
-    showMessage('Camera stopped.', 'info');
-});
+if (stopButton) {
+    stopButton.addEventListener('click', async () => {
+        await stopCamera();
+        showMessage('Camera stopped.', 'info');
+    });
+}
 
-submitCodeButton.addEventListener('click', () => {
-    checkIn(document.getElementById('manualCode').value, 'Manual');
-});
+if (submitCodeButton) {
+    submitCodeButton.addEventListener('click', () => {
+        checkIn(manualCodeInput ? manualCodeInput.value : '', 'Manual');
+    });
+}
 
-document.getElementById('manualCode').addEventListener('keydown', event => {
-    if (event.key === 'Enter') {
-        event.preventDefault();
-        checkIn(event.target.value, 'Manual');
-    }
-});
+if (manualCodeInput) {
+    manualCodeInput.addEventListener('keydown', event => {
+        if (event.key === 'Enter') {
+            event.preventDefault();
+            checkIn(event.target.value, 'Manual');
+        }
+    });
+}
 
 renderHistory();
 

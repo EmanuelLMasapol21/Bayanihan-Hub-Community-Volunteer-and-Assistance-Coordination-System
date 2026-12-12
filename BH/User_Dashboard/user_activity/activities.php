@@ -4,24 +4,24 @@ date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 require_once '../../send_otp.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
 // 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -36,10 +36,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
         $userStmt->close();
     }
@@ -47,7 +43,7 @@ try {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
 
 function recordActivityJoinLog($conn, $userId, $action, $details) {
@@ -63,6 +59,14 @@ function recordActivityJoinLog($conn, $userId, $action, $details) {
     }
 }
 
+function isActivitySchedulePast($activityDate, $endTime) {
+    if (empty($activityDate)) return false;
+    $datePart = substr(trim((string)$activityDate), 0, 10);
+    $timePart = !empty($endTime) ? trim((string)$endTime) : '23:59:59';
+    $endTs = strtotime($datePart . ' ' . $timePart);
+    return ($endTs !== false && $endTs < time());
+}
+
 // 3. HANDLE JOIN / EXPRESS INTEREST SUBMISSION IN MYSQL
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'join_activity') {
     $activityId = (int)($_POST['activity_id'] ?? 0);
@@ -75,7 +79,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
     try {
         // Fetch activity details and current active participant count
         $actStmt = $conn->prepare(
-            "SELECT a.id, a.title, a.location, a.activity_date, a.start_time, a.slots_needed, a.status, a.qr_code_token,
+            "SELECT a.id, a.title, a.location, a.activity_date, a.start_time, a.end_time, a.slots_needed, a.status, a.qr_code_token,
                     (SELECT COUNT(*) FROM activity_participants ap WHERE ap.activity_id = a.id AND ap.status != 'Cancelled') AS joined_count
              FROM activities a
              WHERE a.id = ?
@@ -96,8 +100,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
         $maxVols   = (int)($actRow['slots_needed'] ?? 0);
         $joinedCnt = (int)($actRow['joined_count'] ?? 0);
         $qrCode    = strtoupper(trim((string)($actRow['qr_code_token'] ?: ('BH-ACT-' . str_pad((string)$activityId, 3, '0', STR_PAD_LEFT)))));
+        $isPast    = isActivitySchedulePast($actRow['activity_date'] ?? '', $actRow['end_time'] ?? '');
 
-        if (!in_array($actStatus, ['Planned', 'Upcoming', 'Ongoing'], true)) {
+        if (!in_array($actStatus, ['Planned', 'Upcoming', 'Ongoing'], true) || $isPast) {
             header("Location: activities.php?err=" . urlencode("Registration is closed for \"{$actTitle}\"."));
             exit;
         }
@@ -115,12 +120,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
         }
 
         if ($maxVols > 0 && $joinedCnt >= $maxVols) {
-            header("Location: activities.php?err=" . urlencode("All volunteer slots for \"{$actTitle}\" are already full."));
+            header("Location: activities.php?err=" . urlencode("All slots for \"{$actTitle}\" are already full."));
             exit;
         }
 
         if ($existRow) {
-            $rejoinStmt = $conn->prepare("UPDATE activity_participants SET status = 'Joined' WHERE id = ?");
+            $rejoinStmt = $conn->prepare("UPDATE activity_participants SET status = 'Joined', joined_at = NOW() WHERE id = ?");
             $rejoinId = (int)$existRow['id'];
             $rejoinStmt->bind_param("i", $rejoinId);
             $rejoinStmt->execute();
@@ -137,24 +142,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
         try {
             $dateStr = !empty($actRow['activity_date']) ? date('F j, Y', strtotime($actRow['activity_date'])) : 'TBA';
             $timeStr = !empty($actRow['start_time']) ? date('g:i A', strtotime($actRow['start_time'])) : 'TBA';
-            $notifTitle = "Volunteer Registration Confirmed: {$actTitle}";
+            $notifTitle = "Activity Registration Confirmed: {$actTitle}";
             $notifMsg = "You have joined \"{$actTitle}\" scheduled on {$dateStr} at {$timeStr}, located at {$actRow['location']}. Your attendance QR code token is {$qrCode}.";
 
-            $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at) VALUES (?, ?, 'Volunteer Assignment', 'Both', ?, 0, NOW())");
+            $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at) VALUES (?, ?, 'Activity Assignment', 'Announcement', ?, 0, NOW())");
             if ($notifStmt) {
                 $notifStmt->bind_param("iss", $userId, $notifTitle, $notifMsg);
                 $notifStmt->execute();
                 $notifStmt->close();
             }
 
-            // Send confirmation email copy to the volunteer
-            sendBulkNotificationEmails(
-                $conn,
-                [$userId],
-                'Volunteer Registration',
-                $notifTitle,
-                $notifMsg
-            );
+            if (function_exists('sendBulkNotificationEmails')) {
+                sendBulkNotificationEmails(
+                    $conn,
+                    [$userId],
+                    'Activity Registration',
+                    $notifTitle,
+                    $notifMsg
+                );
+            }
         } catch (Throwable $e) {
             // Ignore if notifications table or SMTP fails
         }
@@ -185,7 +191,7 @@ if (isset($_GET['joined']) && $_GET['joined'] === '1') {
     $noticeIsError = true;
 }
 
-// Helper for category symbol & volunteer roles summary
+// Helper for category symbol & roles summary
 function getCommunityActivityMeta($category) {
     $cat = strtolower(trim((string)$category));
     if (strpos($cat, 'clean') !== false || strpos($cat, 'environment') !== false) {
@@ -203,7 +209,7 @@ function getCommunityActivityMeta($category) {
     if (strpos($cat, 'disaster') !== false || strpos($cat, 'emergency') !== false) {
         return ['symbol' => '⚑', 'roles' => 'Emergency response, coordination & relief support'];
     }
-    return ['symbol' => '♧', 'roles' => 'Community service & event coordination volunteer'];
+    return ['symbol' => '♧', 'roles' => 'Community service & event coordination support'];
 }
 
 // 4. FETCH COMMUNITY ACTIVITIES FROM MYSQL
@@ -244,10 +250,19 @@ try {
             $categoriesMap[$catKey] = $catRaw;
 
             $statusRaw = trim((string)($row['status'] ?? 'Planned'));
+            if ($statusRaw === 'Upcoming') {
+                $statusRaw = 'Planned';
+            }
+
+            $isPast = isActivitySchedulePast($row['activity_date'] ?? '', $row['end_time'] ?? '');
+            if ($isPast && in_array($statusRaw, ['Planned', 'Ongoing'], true)) {
+                $statusRaw = 'Completed';
+            }
+
             $maxVols   = (int)($row['slots_needed'] ?? 0);
             $joinedCnt = (int)($row['joined_count'] ?? 0);
             $userJoined = ((int)($row['is_user_joined'] ?? 0)) > 0;
-            $isOpenStatus = in_array($statusRaw, ['Planned', 'Upcoming', 'Ongoing'], true);
+            $isOpenStatus = in_array($statusRaw, ['Planned', 'Ongoing'], true) && !$isPast;
             $isFull = ($maxVols > 0 && $joinedCnt >= $maxVols);
 
             $dateText = !empty($row['activity_date'])
@@ -263,8 +278,8 @@ try {
             $scheduleStr = $timeRange !== '' ? ($dateText . ' · ' . $timeRange) : $dateText;
 
             $slotsText = $maxVols > 0
-                ? "{$joinedCnt} / {$maxVols} volunteers joined"
-                : "{$joinedCnt} volunteers joined";
+                ? "{$joinedCnt} / {$maxVols} participants joined"
+                : "{$joinedCnt} participants joined";
 
             $meta = getCommunityActivityMeta($catRaw);
             $searchBlob = strtolower(implode(' ', [
@@ -280,7 +295,7 @@ try {
                 'title'       => $row['title'] ?? 'Community Activity',
                 'category'    => $catRaw,
                 'catKey'      => $catKey,
-                'description' => $row['description'] ?? 'Join fellow community members and volunteers in this service activity.',
+                'description' => $row['description'] ?? 'Join fellow community members in this service activity.',
                 'schedule'    => $scheduleStr,
                 'location'    => $row['location'] ?? 'Barangay Hall',
                 'roles'       => $meta['roles'],
@@ -308,7 +323,7 @@ asort($categoriesMap);
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
 
     <title>Community Activities | Bayanihan Hub</title>
-    <link rel="stylesheet" href="activities.css">
+    <link rel="stylesheet" href="activities.css?v=2">
 </head>
 
 <body>
@@ -352,57 +367,57 @@ asort($categoriesMap);
 
             <nav class="menu" aria-label="User navigation">
 
-                <a class="menu-item" href="../user_profile_page/userdashboard.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/userdashboard.php">
                     <span class="menu-icon">⌂</span>
                     <span>Dashboard</span>
                 </a>
 
-                <a class="menu-item" href="request_assistance.php" style="text-decoration:none;">
+                <a class="menu-item" href="request_assistance.php">
                     <span class="menu-icon">✚</span>
                     <span>Request Assistance</span>
                 </a>
 
-                <a class="menu-item" href="my_requests.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_requests.php">
                     <span class="menu-icon">▤</span>
                     <span>My Requests</span>
                 </a>
 
-                <a class="menu-item active" href="activities.php" style="text-decoration:none;">
+                <a class="menu-item active" href="activities.php">
                     <span class="menu-icon">♧</span>
                     <span>Community Activities</span>
                 </a>
 
-                <a class="menu-item" href="my_assignments.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_assignments.php">
                     <span class="menu-icon">✓</span>
                     <span>My Assignments</span>
                 </a>
 
-                <a class="menu-item" href="qr_attend.php" style="text-decoration:none;">
+                <a class="menu-item" href="qr_attend.php">
                     <span class="menu-icon">▦</span>
                     <span>QR Code Attendance</span>
                 </a>
 
-                <a class="menu-item" href="my_participation.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_participation.php">
                     <span class="menu-icon">◷</span>
                     <span>My Participation</span>
                 </a>
 
-                <a class="menu-item" href="../user_profile_page/notifications.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/notifications.php">
                     <span class="menu-icon">✉</span>
                     <span>Notifications</span>
                 </a>
 
-                <a class="menu-item" href="../user_profile_page/my_profile.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/my_profile.php">
                     <span class="menu-icon">⚙</span>
                     <span>My Profile</span>
                 </a>
 
-                <a class="menu-item" href="my_activity_logs.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_activity_logs.php">
                     <span class="menu-icon">▣</span>
                     <span>My Activity Logs</span>
                 </a>
 
-                <a class="menu-item logout-item" href="../user_profile_page/user_logout.php" style="text-decoration:none;">
+                <a class="menu-item logout-item" href="../user_profile_page/user_logout.php">
                     <span class="menu-icon">↪</span>
                     <span>Logout</span>
                 </a>
@@ -471,11 +486,11 @@ asort($categoriesMap);
                                 </div>
                                 <div class="activity-detail">
                                     <span class="detail-icon">♙</span>
-                                    <div><strong>Volunteer Roles &amp; Slots</strong><br><?php echo htmlspecialchars($act['roles']); ?> (<?php echo htmlspecialchars($act['slotsText']); ?>)</div>
+                                    <div><strong>Roles &amp; Slots</strong><br><?php echo htmlspecialchars($act['roles']); ?> (<?php echo htmlspecialchars($act['slotsText']); ?>)</div>
                                 </div>
                             </div>
                             <div class="activity-opportunity">
-                                <strong>Volunteer Opportunity</strong>
+                                <strong>Community Opportunity</strong>
                                 <p>Join this activity to support your community. Once registered, view your task details in My Assignments and check in on-site via QR Code Attendance.</p>
                             </div>
                             <div class="activity-footer">
@@ -484,7 +499,7 @@ asort($categoriesMap);
                                     <button class="activity-button" type="button" disabled>Joined</button>
                                 <?php elseif ($act['isOpen']): ?>
                                     <span class="activity-status">Registration Open (<?php echo htmlspecialchars($act['status']); ?>)</span>
-                                    <form method="POST" action="activities.php" style="margin:0;">
+                                    <form method="POST" action="activities.php" style="margin:0;" onsubmit="const btn=this.querySelector('button[type=submit]'); if(btn){btn.disabled=true; btn.textContent='Joining...';}">
                                         <input type="hidden" name="form_action" value="join_activity">
                                         <input type="hidden" name="activity_id" value="<?php echo (int)$act['id']; ?>">
                                         <button class="activity-button" type="submit">Join Activity</button>
@@ -494,7 +509,7 @@ asort($categoriesMap);
                                     <button class="activity-button" type="button" disabled>Full</button>
                                 <?php else: ?>
                                     <span class="activity-status closed"><?php echo htmlspecialchars($act['status']); ?></span>
-                                    <button class="activity-button" type="button" disabled>Unavailable</button>
+                                    <button class="activity-button" type="button" disabled>Closed</button>
                                 <?php endif; ?>
                             </div>
                         </div>
@@ -502,7 +517,7 @@ asort($categoriesMap);
                 <?php endforeach; ?>
             </section>
 
-            <div class="empty-state" id="emptyState">
+            <div class="empty-state" id="emptyState" <?php echo !empty($activitiesList) ? 'hidden' : ''; ?>>
                 <?php if (empty($activitiesList)): ?>
                     No community activities are currently posted. Please check back soon for upcoming events!
                 <?php else: ?>

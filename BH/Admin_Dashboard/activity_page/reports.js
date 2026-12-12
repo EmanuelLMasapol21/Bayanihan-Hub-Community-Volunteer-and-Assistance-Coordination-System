@@ -46,11 +46,15 @@ function isCompleted(record) {
 }
 
 function updateSummary() {
-    document.getElementById("totalUsers").textContent = getUsers().length;
-    document.getElementById("totalRequests").textContent = getRequests().length;
-    document.getElementById("totalAttendance").textContent = getAttendance().length;
-    document.getElementById("totalActivities").textContent =
-        getActivities().filter(isCompleted).length;
+    const usersEl = document.getElementById("totalUsers");
+    const reqEl = document.getElementById("totalRequests");
+    const attEl = document.getElementById("totalAttendance");
+    const actEl = document.getElementById("totalActivities");
+
+    if (usersEl) usersEl.textContent = getUsers().length;
+    if (reqEl) reqEl.textContent = getRequests().length;
+    if (attEl) attEl.textContent = getAttendance().length;
+    if (actEl) actEl.textContent = getActivities().filter(isCompleted).length;
 }
 
 const reports = {
@@ -63,7 +67,7 @@ const reports = {
             r.name || "N/A",
             r.email || "N/A",
             r.phone || "N/A",
-            r.role || "Resident",
+            r.role || "User",
             r.status || "Active"
         ],
         search: r => [r.id, r.name, r.email, r.phone, r.role, r.status]
@@ -82,8 +86,8 @@ const reports = {
         search: r => [r.id, r.applicant, r.requestType, r.status]
     },
     attendance: {
-        title: "Volunteer Attendance Report",
-        headers: ["Attendance ID", "Volunteer", "Activity", "Date", "Time", "Status"],
+        title: "User Attendance Report",
+        headers: ["Attendance ID", "Community User", "Activity", "Date", "Time", "Method", "Status"],
         source: getAttendance,
         row: r => [
             r.id || "N/A",
@@ -91,20 +95,21 @@ const reports = {
             r.activityName || "N/A",
             displayDate(r.date),
             r.time || "N/A",
+            r.method || "QR Scan",
             r.status || "Present"
         ],
-        search: r => [r.id, r.volunteer, r.activityName, r.status]
+        search: r => [r.id, r.volunteer, r.activityName, r.method, r.status]
     },
     participation: {
-        title: "Volunteer Participation Report",
-        headers: ["Record ID", "Volunteer", "Activity", "Date", "Assignment", "Status"],
+        title: "User Participation Report",
+        headers: ["Record ID", "Community User", "Activity", "Date", "Category", "Status"],
         source: getParticipation,
         row: r => [
             r.id || "N/A",
             r.volunteer || "N/A",
             r.activityName || "N/A",
             displayDate(r.date),
-            r.assignment || "Volunteer Support",
+            r.assignment || "Community Service",
             r.status || "Joined"
         ],
         search: r => [r.id, r.volunteer, r.activityName, r.assignment, r.status]
@@ -129,11 +134,12 @@ let currentHeaders = [];
 let currentRows = [];
 
 function withinDateRange(record) {
-    const rawDate = String(record?.date || "").slice(0, 10);
-    if (!rawDate) return true;
+    const start = document.getElementById("startDate")?.value || "";
+    const end = document.getElementById("endDate")?.value || "";
+    if (!start && !end) return true;
 
-    const start = document.getElementById("startDate").value;
-    const end = document.getElementById("endDate").value;
+    const rawDate = String(record?.date || "").slice(0, 10);
+    if (!rawDate) return false;
 
     if (start && rawDate < start) return false;
     if (end && rawDate > end) return false;
@@ -141,9 +147,9 @@ function withinDateRange(record) {
 }
 
 function generateReport() {
-    const type = document.getElementById("reportType").value;
-    const definition = reports[type];
-    const query = document.getElementById("searchReport").value.trim().toLowerCase();
+    const type = document.getElementById("reportType")?.value || "users";
+    const definition = reports[type] || reports.users;
+    const query = (document.getElementById("searchReport")?.value || "").trim().toLowerCase();
 
     const records = definition.source().filter(record => {
         if (!withinDateRange(record)) return false;
@@ -156,14 +162,21 @@ function generateReport() {
     currentHeaders = definition.headers;
     currentRows = records.map(definition.row);
 
-    document.getElementById("reportTitle").textContent = definition.title;
-    document.getElementById("recordCount").textContent =
-        records.length + (records.length === 1 ? " record found" : " records found");
-
-    document.getElementById("reportHead").innerHTML =
-        "<tr>" + currentHeaders.map(item => `<th>${safe(item)}</th>`).join("") + "</tr>";
-
+    const titleEl = document.getElementById("reportTitle");
+    const countEl = document.getElementById("recordCount");
+    const headEl = document.getElementById("reportHead");
     const body = document.getElementById("reportBody");
+
+    if (titleEl) titleEl.textContent = definition.title;
+    if (countEl) {
+        countEl.textContent = records.length + (records.length === 1 ? " record found" : " records found");
+    }
+
+    if (headEl) {
+        headEl.innerHTML = "<tr>" + currentHeaders.map(item => `<th>${safe(item)}</th>`).join("") + "</tr>";
+    }
+
+    if (!body) return;
 
     if (!currentRows.length) {
         body.innerHTML = `<tr><td colspan="${currentHeaders.length}" class="empty-message">
@@ -198,7 +211,7 @@ function exportCSV() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = document.getElementById("reportType").value + "_report.csv";
+    link.download = (document.getElementById("reportType")?.value || "bayanihan") + "_report.csv";
     document.body.appendChild(link);
     link.click();
     link.remove();
@@ -217,7 +230,7 @@ function printReport() {
         return;
     }
 
-    const title = document.getElementById("reportTitle").textContent;
+    const title = document.getElementById("reportTitle")?.textContent || "Bayanihan Hub Report";
     const headings = currentHeaders.map(value => `<th>${safe(value)}</th>`).join("");
     const rows = currentRows.map(row =>
         "<tr>" + row.map(value => `<td>${safe(value)}</td>`).join("") + "</tr>"
@@ -246,19 +259,19 @@ function printReport() {
 }
 
 function resetFilters() {
-    document.getElementById("reportType").value = "users";
-    document.getElementById("searchReport").value = "";
-    document.getElementById("startDate").value = "";
-    document.getElementById("endDate").value = "";
+    const typeEl = document.getElementById("reportType");
+    const searchEl = document.getElementById("searchReport");
+    const startEl = document.getElementById("startDate");
+    const endEl = document.getElementById("endDate");
+
+    if (typeEl) typeEl.value = "users";
+    if (searchEl) searchEl.value = "";
+    if (startEl) startEl.value = "";
+    if (endEl) endEl.value = "";
     generateReport();
 }
 
-document.addEventListener("DOMContentLoaded", function() {
+document.addEventListener("DOMContentLoaded", function () {
     updateSummary();
     generateReport();
-
-    document.getElementById("reportType").addEventListener("change", generateReport);
-    document.getElementById("searchReport").addEventListener("input", generateReport);
-    document.getElementById("startDate").addEventListener("change", generateReport);
-    document.getElementById("endDate").addEventListener("change", generateReport);
 });

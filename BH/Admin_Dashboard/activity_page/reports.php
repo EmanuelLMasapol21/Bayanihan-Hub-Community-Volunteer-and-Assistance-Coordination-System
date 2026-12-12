@@ -1,14 +1,16 @@
 <?php
 session_start();
+date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -33,13 +35,13 @@ $reportDatasets = [
     'activities'    => []
 ];
 
-// 2. FETCH REGISTERED USERS
+// 2. FETCH REGISTERED USERS (UNIFIED ADMIN / USER ROLES)
 try {
     $res = $conn->query("SELECT id, first_name, middle_name, last_name, email, phone, account_type, role, status, created_at FROM users ORDER BY id ASC");
     if ($res) {
         while ($row = $res->fetch_assoc()) {
-            $isAdmin = (strtolower(trim($row['role'] ?? '')) === 'admin' || strtolower(trim($row['account_type'] ?? '')) === 'admin');
-            $roleLabel = $isAdmin ? 'Admin' : ucfirst(strtolower(trim($row['account_type'] ?: 'Resident')));
+            $isAdmin = (strtolower(trim((string)($row['role'] ?? ''))) === 'admin' || strtolower(trim((string)($row['account_type'] ?? ''))) === 'admin');
+            $roleLabel = $isAdmin ? 'Admin' : 'User';
 
             $reportDatasets['users'][] = [
                 'id'     => 'BH-U' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
@@ -47,7 +49,7 @@ try {
                 'email'  => $row['email'] ?? 'N/A',
                 'phone'  => !empty($row['phone']) ? $row['phone'] : 'N/A',
                 'role'   => $roleLabel,
-                'status' => ucfirst(strtolower(trim($row['status'] ?: 'Active'))),
+                'status' => ucfirst(strtolower(trim((string)($row['status'] ?? 'Active')))),
                 'date'   => !empty($row['created_at']) ? date('Y-m-d', strtotime($row['created_at'])) : ''
             ];
         }
@@ -58,20 +60,30 @@ try {
 
 // 3. FETCH ASSISTANCE REQUESTS
 try {
-    $sql = "SELECT ar.id, ar.request_type, ar.status, ar.created_at,
+    $sql = "SELECT ar.id, ar.reference_code, ar.request_type, ar.status, ar.created_at,
                    u.first_name, u.middle_name, u.last_name
             FROM assistance_requests ar
             LEFT JOIN users u ON ar.user_id = u.id
-            ORDER BY ar.created_at DESC";
+            ORDER BY ar.created_at DESC, ar.id DESC";
     $res = $conn->query($sql);
     if ($res) {
         while ($row = $res->fetch_assoc()) {
+            $reqId = (int)$row['id'];
+            $displayId = !empty($row['reference_code'])
+                ? $row['reference_code']
+                : 'BH-AR' . str_pad((string)$reqId, 3, '0', STR_PAD_LEFT);
+
+            $statusRaw = trim((string)($row['status'] ?? 'Pending'));
+            if ($statusRaw === 'Under Review') {
+                $statusRaw = 'In Progress';
+            }
+
             $reportDatasets['requests'][] = [
-                'id'          => 'BH-REQ-' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
-                'applicant'   => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown Resident'),
+                'id'          => $displayId,
+                'applicant'   => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown User'),
                 'requestType' => $row['request_type'] ?? 'General Assistance',
                 'date'        => !empty($row['created_at']) ? date('Y-m-d', strtotime($row['created_at'])) : '',
-                'status'      => $row['status'] ?? 'Pending'
+                'status'      => $statusRaw
             ];
         }
     }
@@ -79,25 +91,28 @@ try {
     $reportDatasets['requests'] = [];
 }
 
-// 4. FETCH VOLUNTEER ATTENDANCE RECORDS
+// 4. FETCH USER ATTENDANCE RECORDS (FIXED: USES att.time_in)
 try {
-    $sql = "SELECT att.id, att.check_in_time, att.status,
+    $sql = "SELECT att.id, att.time_in, att.scan_method, att.status,
                    u.first_name, u.middle_name, u.last_name,
                    a.title AS activity_title
             FROM attendance_records att
             LEFT JOIN users u ON att.user_id = u.id
             LEFT JOIN activities a ON att.activity_id = a.id
-            ORDER BY att.check_in_time DESC";
+            ORDER BY att.time_in DESC, att.id DESC";
     $res = $conn->query($sql);
     if ($res) {
         while ($row = $res->fetch_assoc()) {
-            $checkIn = $row['check_in_time'] ?? '';
+            $checkIn = $row['time_in'] ?? '';
+            $ts = $checkIn !== '' ? strtotime($checkIn) : false;
+
             $reportDatasets['attendance'][] = [
-                'id'           => 'BH-ATT-' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
-                'volunteer'    => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown Volunteer'),
+                'id'           => 'BH-AT' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
+                'volunteer'    => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown User'),
                 'activityName' => $row['activity_title'] ?? 'Community Activity',
-                'date'         => $checkIn !== '' ? date('Y-m-d', strtotime($checkIn)) : '',
-                'time'         => $checkIn !== '' ? date('h:i A', strtotime($checkIn)) : 'N/A',
+                'date'         => $ts ? date('Y-m-d', $ts) : '',
+                'time'         => $ts ? date('h:i A', $ts) : 'N/A',
+                'method'       => $row['scan_method'] ?? 'QR Scan',
                 'status'       => $row['status'] ?? 'Present'
             ];
         }
@@ -106,7 +121,7 @@ try {
     $reportDatasets['attendance'] = [];
 }
 
-// 5. FETCH VOLUNTEER PARTICIPATION RECORDS
+// 5. FETCH USER PARTICIPATION RECORDS
 try {
     $sql = "SELECT ap.id, ap.status, ap.joined_at,
                    u.first_name, u.middle_name, u.last_name,
@@ -114,17 +129,19 @@ try {
             FROM activity_participants ap
             LEFT JOIN users u ON ap.user_id = u.id
             LEFT JOIN activities a ON ap.activity_id = a.id
-            ORDER BY ap.joined_at DESC";
+            ORDER BY ap.joined_at DESC, ap.id DESC";
     $res = $conn->query($sql);
     if ($res) {
         while ($row = $res->fetch_assoc()) {
             $rawDate = !empty($row['activity_date']) ? $row['activity_date'] : ($row['joined_at'] ?? '');
+            $ts = $rawDate !== '' ? strtotime($rawDate) : false;
+
             $reportDatasets['participation'][] = [
-                'id'           => 'BH-PRT-' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
-                'volunteer'    => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown Volunteer'),
+                'id'           => 'BH-PT' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
+                'volunteer'    => formatPersonName($row['first_name'], $row['middle_name'], $row['last_name'], 'Unknown User'),
                 'activityName' => $row['activity_title'] ?? 'Community Activity',
-                'date'         => $rawDate !== '' ? date('Y-m-d', strtotime($rawDate)) : '',
-                'assignment'   => !empty($row['category']) ? $row['category'] : 'Volunteer Support',
+                'date'         => $ts ? date('Y-m-d', $ts) : '',
+                'assignment'   => !empty($row['category']) ? $row['category'] : 'Community Service',
                 'status'       => $row['status'] ?? 'Joined'
             ];
         }
@@ -135,25 +152,34 @@ try {
 
 // 6. FETCH COMMUNITY ACTIVITIES
 try {
-    $sql = "SELECT id, title, location, description, activity_date, status
+    $sql = "SELECT id, title, category, location, description, activity_date, status
             FROM activities
-            ORDER BY activity_date DESC";
+            ORDER BY activity_date DESC, id DESC";
     $res = $conn->query($sql);
     if ($res) {
         while ($row = $res->fetch_assoc()) {
+            $rawStatus = trim((string)($row['status'] ?? 'Planned'));
+            if ($rawStatus === 'Upcoming') {
+                $rawStatus = 'Planned';
+            }
+
             $reportDatasets['activities'][] = [
-                'id'          => 'BH-ACT-' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
+                'id'          => 'BH-CA' . str_pad((string)$row['id'], 3, '0', STR_PAD_LEFT),
                 'title'       => $row['title'] ?? 'Community Activity',
+                'category'    => $row['category'] ?? 'Community Service',
                 'date'        => !empty($row['activity_date']) ? date('Y-m-d', strtotime($row['activity_date'])) : '',
                 'location'    => !empty($row['location']) ? $row['location'] : 'N/A',
                 'description' => !empty($row['description']) ? $row['description'] : 'N/A',
-                'status'      => $row['status'] ?? 'Upcoming'
+                'status'      => $rawStatus
             ];
         }
     }
 } catch (Throwable $e) {
     $reportDatasets['activities'] = [];
 }
+
+$minFilterDate = '2020-01-01';
+$maxFilterDate = date('Y-m-d', strtotime('+5 years'));
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -161,7 +187,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Reports and Records | Bayanihan Hub</title>
-<link rel="stylesheet" href="reports.css">
+<link rel="stylesheet" href="reports.css?v=2">
 </head>
 
 <body>
@@ -260,9 +286,8 @@ try {
                 <div>
                     <h2>Reports and Records</h2>
                     <p class="page-description">
-                        Generate and review reports about registered users,
-                        assistance requests, volunteer attendance, participation,
-                        and completed community activities.
+                        Generate, export, and print official reports for registered users,
+                        assistance requests, attendance records, participation, and completed community activities.
                     </p>
                 </div>
             </div>
@@ -290,9 +315,9 @@ try {
                 <article class="stat-card">
                     <div class="stat-icon">▦</div>
                     <div class="stat-info">
-                        <h3>Volunteer Attendance</h3>
+                        <h3>User Attendance</h3>
                         <div class="stat-number" id="totalAttendance">0</div>
-                        <p>Volunteer attendance overview</p>
+                        <p>Recorded check-ins overview</p>
                     </div>
                 </article>
 
@@ -310,34 +335,34 @@ try {
             <section class="panel">
                 <h3>Generate Report</h3>
                 <p class="panel-description">
-                    Select a report category and date range to view the corresponding records.
+                    Select a report category and optional date range to view, export, or print the corresponding records.
                 </p>
 
                 <div class="form-grid">
                     <div class="form-group">
                         <label for="reportType">Report Category</label>
-                        <select id="reportType">
+                        <select id="reportType" onchange="generateReport()">
                             <option value="users">Registered Users</option>
                             <option value="requests">Assistance Requests</option>
-                            <option value="attendance">Volunteer Attendance</option>
-                            <option value="participation">Volunteer Participation</option>
+                            <option value="attendance">User Attendance</option>
+                            <option value="participation">User Participation</option>
                             <option value="activities">Completed Community Activities</option>
                         </select>
                     </div>
 
                     <div class="form-group">
                         <label for="searchReport">Search Records</label>
-                        <input type="text" id="searchReport" placeholder="Search records...">
+                        <input type="text" id="searchReport" placeholder="Search records..." oninput="generateReport()">
                     </div>
 
                     <div class="form-group">
                         <label for="startDate">Start Date</label>
-                        <input type="date" id="startDate">
+                        <input type="date" id="startDate" min="<?php echo $minFilterDate; ?>" max="<?php echo $maxFilterDate; ?>" onchange="generateReport()">
                     </div>
 
                     <div class="form-group">
                         <label for="endDate">End Date</label>
-                        <input type="date" id="endDate">
+                        <input type="date" id="endDate" min="<?php echo $minFilterDate; ?>" max="<?php echo $maxFilterDate; ?>" onchange="generateReport()">
                     </div>
                 </div>
 
@@ -381,7 +406,7 @@ try {
                             <span class="module-icon">♙</span>
                             <div>
                                 <strong>Registered Users</strong>
-                                <small>View resident and volunteer account records.</small>
+                                <small>View unified Admin and User account records.</small>
                             </div>
                         </div>
 
@@ -396,16 +421,16 @@ try {
                         <div class="module">
                             <span class="module-icon">▦</span>
                             <div>
-                                <strong>Volunteer Attendance</strong>
-                                <small>Review volunteer attendance records.</small>
+                                <strong>User Attendance</strong>
+                                <small>Review recorded check-in dates, times, and statuses.</small>
                             </div>
                         </div>
 
                         <div class="module">
                             <span class="module-icon">✚</span>
                             <div>
-                                <strong>Volunteer Participation and Activities</strong>
-                                <small>Review participation and completed community activities.</small>
+                                <strong>User Participation and Activities</strong>
+                                <small>Review participation logs and completed community activities.</small>
                             </div>
                         </div>
                     </div>
@@ -462,7 +487,7 @@ try {
 <script>
 window.SERVER_REPORTS_DATA = <?php echo json_encode($reportDatasets, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 </script>
-<script src="reports.js"></script>
+<script src="reports.js?v=2"></script>
 
 </body>
 </html>

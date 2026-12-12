@@ -3,26 +3,26 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 $userPhone = '';
 $userAddress = '';
 
 // 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER & FORM PRE-FILL
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type, phone, address FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, phone, address FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -37,10 +37,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
             $userPhone = trim((string)($uRow['phone'] ?? ''));
             $userAddress = trim((string)($uRow['address'] ?? ''));
         }
@@ -50,7 +46,7 @@ try {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
 
 function recordAssistanceUserLog($conn, $userId, $action, $details) {
@@ -77,9 +73,9 @@ $formAdditionalInfo = '';
 
 // 3. HANDLE ASSISTANCE REQUEST SUBMISSION
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    $formFullName       = trim($_POST['full_name'] ?? '');
-    $formContact        = trim($_POST['contact_number'] ?? '');
-    $formAddress        = trim($_POST['address'] ?? '');
+    $formFullName       = trim(preg_replace('/\s+/', ' ', $_POST['full_name'] ?? ''));
+    $formContact        = trim(preg_replace('/[\s\-]+/', '', $_POST['contact_number'] ?? ''));
+    $formAddress        = trim(preg_replace('/\s+/', ' ', $_POST['address'] ?? ''));
     $formCategory       = trim($_POST['category'] ?? '');
     $formUrgency        = trim($_POST['urgency'] ?? '');
     $formDetails        = trim($_POST['details'] ?? '');
@@ -98,10 +94,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($formFullName === '' || $formContact === '' || $formAddress === '' || $formCategory === '' || $formUrgency === '' || $formDetails === '') {
         $errorMessage = 'Please fill in all required fields marked with (*).';
+    } elseif (!preg_match('/^(09\d{9}|\+639\d{9})$/', $formContact)) {
+        $errorMessage = 'Please enter a valid Philippine mobile number (e.g., 09XXXXXXXXX or +639XXXXXXXXX).';
     } elseif (!in_array($formCategory, $allowedCategories, true)) {
         $errorMessage = 'Please select a valid assistance category.';
     } elseif (!in_array($formUrgency, $allowedUrgencies, true)) {
         $errorMessage = 'Please select a valid urgency level.';
+    } elseif (mb_strlen($formDetails) > 2000) {
+        $errorMessage = 'Request details must not exceed 2,000 characters.';
+    } elseif (mb_strlen($formAdditionalInfo) > 1000) {
+        $errorMessage = 'Additional information must not exceed 1,000 characters.';
     } else {
         // Combine main details, optional info, and any alternate contact/name into description
         $combinedDescription = $formDetails;
@@ -168,11 +170,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $updRef->close();
                 }
 
-                // Notify the resident in their Notification Center
+                // Notify the community user in their Notification Center
                 try {
                     $notifTitle = "Assistance Request Submitted ({$displayReqId})";
                     $notifMsg = "Your {$formCategory} request ({$displayReqId}) with {$formUrgency} urgency has been received and is now Pending administrator review.";
-                    $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)");
+                    $notifStmt = $conn->prepare(
+                        "INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at)
+                         VALUES (?, ?, 'Assistance Request Update', 'Announcement', ?, 0, NOW())"
+                    );
                     if ($notifStmt) {
                         $notifStmt->bind_param("iss", $userId, $notifTitle, $notifMsg);
                         $notifStmt->execute();
@@ -180,26 +185,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     }
                 } catch (Throwable $e) {
                     // Ignore if notifications table is not yet created
-                }
-
-                // Notify active administrators
-                try {
-                    $adminRes = $conn->query("SELECT id FROM users WHERE role = 'admin' AND status = 'active'");
-                    if ($adminRes) {
-                        $adminNotif = $conn->prepare("INSERT INTO notifications (user_id, title, message, is_read) VALUES (?, ?, ?, 0)");
-                        $aTitle = "New Assistance Request ({$displayReqId})";
-                        $aMsg = "{$formFullName} submitted a {$formCategory} request ({$formUrgency} urgency).";
-                        while ($aRow = $adminRes->fetch_assoc()) {
-                            $aid = (int)$aRow['id'];
-                            if ($adminNotif) {
-                                $adminNotif->bind_param("iss", $aid, $aTitle, $aMsg);
-                                $adminNotif->execute();
-                            }
-                        }
-                        if ($adminNotif) $adminNotif->close();
-                    }
-                } catch (Throwable $e) {
-                    // Ignore if notifications query fails
                 }
 
                 // Record in user activity logs
@@ -358,7 +343,7 @@ $submittedReqId = trim($_GET['req_id'] ?? '');
                     understand and review your request.
                 </p>
 
-                <form method="POST" action="request_assistance.php" id="assistanceForm">
+                <form method="POST" action="request_assistance.php" id="assistanceForm" onsubmit="const btn=this.querySelector('button[type=submit]'); if(btn){btn.disabled=true; btn.textContent='Submitting...';}">
                     <div class="form-grid">
 
                         <div class="form-group">

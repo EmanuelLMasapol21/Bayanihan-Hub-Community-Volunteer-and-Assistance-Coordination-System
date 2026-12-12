@@ -54,16 +54,28 @@
             return !isNaN(date) && isToday(date);
         }).length;
 
-        document.getElementById("totalLogs").textContent = sortedLogs.length;
-        document.getElementById("todayLogs").textContent = todayCount;
-        document.getElementById("moduleCount").textContent =
-            new Set(sortedLogs.map(log => log.module || "General")).size;
+        const totalEl = document.getElementById("totalLogs");
+        const todayEl = document.getElementById("todayLogs");
+        const moduleEl = document.getElementById("moduleCount");
+
+        if (totalEl) totalEl.textContent = sortedLogs.length;
+        if (todayEl) todayEl.textContent = todayCount;
+        if (moduleEl) {
+            moduleEl.textContent = new Set(sortedLogs.map(log => log.module || "General")).size;
+        }
 
         populateModules(sortedLogs);
 
-        const search = document.getElementById("searchLogs").value.trim().toLowerCase();
-        const moduleFilter = document.getElementById("filterModule").value;
-        const dateFilter = document.getElementById("filterDate").value;
+        const searchInput = document.getElementById("searchLogs");
+        const moduleSelect = document.getElementById("filterModule");
+        const dateSelect = document.getElementById("filterDate");
+        const tbody = document.getElementById("logsTableBody");
+
+        if (!tbody) return;
+
+        const search = searchInput ? searchInput.value.trim().toLowerCase() : "";
+        const moduleFilter = moduleSelect ? moduleSelect.value : "all";
+        const dateFilter = dateSelect ? dateSelect.value : "all";
         const now = new Date();
 
         const filtered = sortedLogs.filter(log => {
@@ -87,8 +99,6 @@
 
             return matchesSearch && matchesModule && matchesDate;
         });
-
-        const tbody = document.getElementById("logsTableBody");
 
         if (filtered.length === 0) {
             const hasLogs = sortedLogs.length > 0;
@@ -123,20 +133,13 @@
         }).join("");
     }
 
-    document.getElementById("searchLogs").addEventListener("input", renderLogs);
-    document.getElementById("filterModule").addEventListener("change", renderLogs);
-    document.getElementById("filterDate").addEventListener("change", renderLogs);
+    const searchEl = document.getElementById("searchLogs");
+    const moduleFilterEl = document.getElementById("filterModule");
+    const dateFilterEl = document.getElementById("filterDate");
 
-    document.getElementById("clearLogs").addEventListener("click", function () {
-        if (logs.length === 0) {
-            alert("You do not have any activity logs to clear.");
-            return;
-        }
-        if (!confirm("Are you sure you want to clear all your activity logs from the database?")) {
-            return;
-        }
-        document.getElementById("clearLogsForm").submit();
-    });
+    if (searchEl) searchEl.addEventListener("input", renderLogs);
+    if (moduleFilterEl) moduleFilterEl.addEventListener("change", renderLogs);
+    if (dateFilterEl) dateFilterEl.addEventListener("change", renderLogs);
 
     renderLogs();
 })();

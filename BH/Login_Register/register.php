@@ -23,13 +23,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $phone           = trim($_POST['phone'] ?? '');
     $email           = strtolower(trim($_POST['email'] ?? ''));
     $address         = trim($_POST['address'] ?? '');
-    $accountType     = trim($_POST['accountType'] ?? '');
+    $accountType     = 'User'; // Unified role replacing Resident, Volunteer, and Both
     $password        = $_POST['password'] ?? '';
     $confirmPassword = $_POST['confirmPassword'] ?? '';
     $terms           = isset($_POST['terms']);
 
-    if (!$firstName || !$lastName || !$birthDate || !$gender || !$phone || !$email || !$address || !$accountType || !$password || !$confirmPassword) {
+    $allowedGenders = ['Male', 'Female', 'Prefer not to say'];
+    $minBirthDate   = '1920-01-01';
+    $maxBirthDate   = date('Y-m-d', strtotime('-13 years'));
+
+    if (!$firstName || !$lastName || !$birthDate || !$gender || !$phone || !$email || !$address || !$password || !$confirmPassword) {
         $message = 'Please complete all required fields.';
+        $messageType = 'error';
+    } elseif (!in_array($gender, $allowedGenders, true)) {
+        $message = 'Please select a valid gender option.';
+        $messageType = 'error';
+    } elseif ($birthDate < $minBirthDate || $birthDate > $maxBirthDate) {
+        $message = 'Please enter a valid date of birth (you must be at least 13 years old).';
         $messageType = 'error';
     } elseif (!preg_match('/^09[0-9]{9}$/', $phone)) {
         $message = 'Please enter a valid 11-digit Philippine mobile number starting with 09.';
@@ -37,8 +47,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $message = 'Please enter a valid email address.';
         $messageType = 'error';
-    } elseif (strlen($password) < 8) {
-        $message = 'Password must contain at least 8 characters.';
+    } elseif (!preg_match('/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}$/', $password)) {
+        $message = 'Password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character.';
         $messageType = 'error';
     } elseif ($password !== $confirmPassword) {
         $message = 'Password and Confirm Password do not match.';
@@ -84,9 +94,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($insertStmt->execute()) {
                 $message = 'Registration successful! Redirecting to Login Page...';
                 $messageType = 'success';
+                $_POST = [];
                 header("refresh:2;url=login.php");
             } else {
-                $message = 'Database error: Unable to create account. Please try again.';
+                $message = 'Unable to create account right now. Please try again later.';
                 $messageType = 'error';
             }
             $insertStmt->close();
@@ -141,7 +152,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 <p>
                     Register to become part of Bayanihan Hub.
-                    Provide your information below to get started.
+                    Provide your information below to access both community assistance and volunteer opportunities.
                 </p>
 
             </div>
@@ -151,9 +162,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <form class="register-form" id="registerForm" method="POST" action="">
 
                 <div id="message"
-                    class="message <?php echo htmlspecialchars($messageType); ?>"
+                    class="message <?php echo htmlspecialchars($messageType ?? ''); ?>"
                     role="alert"
-                    aria-live="polite"><?php echo htmlspecialchars($message); ?></div>
+                    aria-live="polite"><?php echo htmlspecialchars($message ?? ''); ?></div>
 
 
                 <!-- PERSONAL INFORMATION -->
@@ -165,31 +176,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                     <div class="form-group">
                         <label for="firstName">First Name <span class="required">*</span></label>
-                        <input type="text" id="firstName" name="firstName" placeholder="Enter first name" required>
+                        <input type="text" id="firstName" name="firstName" placeholder="Enter first name"
+                               pattern=".*\S+.*" title="First name cannot be blank or spaces only"
+                               value="<?php echo htmlspecialchars($_POST['firstName'] ?? ''); ?>" required>
                     </div>
 
                     <div class="form-group">
                         <label for="lastName">Last Name <span class="required">*</span></label>
-                        <input type="text" id="lastName" name="lastName" placeholder="Enter last name" required>
+                        <input type="text" id="lastName" name="lastName" placeholder="Enter last name"
+                               pattern=".*\S+.*" title="Last name cannot be blank or spaces only"
+                               value="<?php echo htmlspecialchars($_POST['lastName'] ?? ''); ?>" required>
                     </div>
 
                     <div class="form-group">
                         <label for="middleName">Middle Name</label>
-                        <input type="text" id="middleName" name="middleName" placeholder="Enter middle name (optional)">
+                        <input type="text" id="middleName" name="middleName" placeholder="Enter middle name (optional)"
+                               value="<?php echo htmlspecialchars($_POST['middleName'] ?? ''); ?>">
                     </div>
 
                     <div class="form-group">
                         <label for="birthDate">Date of Birth <span class="required">*</span></label>
-                        <input type="date" id="birthDate" name="birthDate" required>
+                        <input type="date" id="birthDate" name="birthDate"
+                               min="1920-01-01"
+                               max="<?php echo date('Y-m-d', strtotime('-13 years')); ?>"
+                               value="<?php echo htmlspecialchars($_POST['birthDate'] ?? ''); ?>" required>
                     </div>
 
                     <div class="form-group">
                         <label for="gender">Gender <span class="required">*</span></label>
                         <select id="gender" name="gender" required>
                             <option value="">Select gender</option>
-                            <option value="Male">Male</option>
-                            <option value="Female">Female</option>
-                            <option value="Prefer not to say">Prefer not to say</option>
+                            <option value="Male" <?php echo (($_POST['gender'] ?? '') === 'Male') ? 'selected' : ''; ?>>Male</option>
+                            <option value="Female" <?php echo (($_POST['gender'] ?? '') === 'Female') ? 'selected' : ''; ?>>Female</option>
+                            <option value="Prefer not to say" <?php echo (($_POST['gender'] ?? '') === 'Prefer not to say') ? 'selected' : ''; ?>>Prefer not to say</option>
                         </select>
                     </div>
 
@@ -229,27 +248,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     </div>
                 </div>
 
-                <!-- ACCOUNT TYPE -->
-                <h3 class="section-title">Account Type</h3>
-                <div class="form-group">
-                    <label>Select your participation type <span class="required">*</span></label>
-                    <div class="account-options">
-                        <label class="account-option">
-                            <input type="radio" name="accountType" value="Resident" <?php echo (($_POST['accountType'] ?? '') === 'Resident') ? 'checked' : ''; ?> required>
-                            <span>Resident <small>Access community assistance services.</small></span>
-                        </label>
-
-                        <label class="account-option">
-                            <input type="radio" name="accountType" value="Volunteer" <?php echo (($_POST['accountType'] ?? '') === 'Volunteer') ? 'checked' : ''; ?>>
-                            <span>Volunteer <small>Participate in community activities.</small></span>
-                        </label>
-
-                        <label class="account-option">
-                            <input type="radio" name="accountType" value="Both" <?php echo (($_POST['accountType'] ?? '') === 'Both') ? 'checked' : ''; ?>>
-                            <span>Both <small>Access services and volunteer opportunities.</small></span>
-                        </label>
-                    </div>
-                </div>
 
                 <!-- ACCOUNT SECURITY -->
                 <h3 class="section-title">Account Security</h3>
@@ -258,18 +256,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         <label for="password">Password <span class="required">*</span></label>
                         <div class="input-wrap">
                             <input type="password" id="password" name="password" class="password-input"
-                                   placeholder="Create a password" minlength="8" autocomplete="new-password" required>
+                                   placeholder="Create a strong password"
+                                   minlength="8"
+                                   pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}"
+                                   title="Must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character."
+                                   autocomplete="new-password" required>
                             <button type="button" class="toggle-password" data-target="password" aria-label="Show password" aria-pressed="false">
                                 <i class="fa-solid fa-eye" aria-hidden="true"></i>
                             </button>
                         </div>
+                        <small class="password-hint" style="display:block; margin-top:6px; color:#555; font-size:0.82rem;">
+                            Must be at least 8 characters with uppercase, lowercase, number, and symbol.
+                        </small>
                     </div>
 
                     <div class="form-group">
                         <label for="confirmPassword">Confirm Password <span class="required">*</span></label>
                         <div class="input-wrap">
                             <input type="password" id="confirmPassword" name="confirmPassword" class="password-input"
-                                   placeholder="Confirm your password" minlength="8" autocomplete="new-password" required>
+                                   placeholder="Confirm your password"
+                                   minlength="8"
+                                   autocomplete="new-password" required>
                             <button type="button" class="toggle-password" data-target="confirmPassword" aria-label="Show confirm password" aria-pressed="false">
                                 <i class="fa-solid fa-eye" aria-hidden="true"></i>
                             </button>
@@ -328,39 +335,38 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             <button type="button" class="privacy-close" id="privacyClose" aria-label="Close privacy policy">&times;</button>
         </div>
 
-        <p><strong>Effective Date:</strong> November 2026</p>
+        <p><strong>Effective Date:</strong> December 2026</p>
         <p>Bayanihan Hub: Community Volunteer and Assistance Coordination System respects your privacy. This policy explains what information is collected when you register, why it is used, and how it is handled within the system.</p>
 
         <h3>1. Information We Collect</h3>
-        <p>When you create an account, the system may ask for your name, date of birth, gender, phone number, email address, home address, account type, and password. The system may also record information related to assistance requests, volunteer activities, attendance, and your use of system features.</p>
+        <p>When you create a User account, the system collects your name, date of birth, gender, phone number, email address, home address, and encrypted password. The system also records information related to assistance requests, volunteer activities, assignments, and attendance.</p>
 
         <h3>2. How We Use Your Information</h3>
         <ul>
-            <li>To create, identify, and manage your Bayanihan Hub account.</li>
+            <li>To create, identify, and manage your Bayanihan Hub User account.</li>
             <li>To process and coordinate community assistance requests.</li>
             <li>To organize volunteer registration, activities, assignments, and attendance.</li>
-            <li>To send relevant announcements and system notifications.</li>
-            <li>To maintain system records and help protect the system from unauthorized use.</li>
+            <li>To send relevant announcements, OTP verifications, and system notifications.</li>
+            <li>To maintain system records and protect the system from unauthorized use.</li>
         </ul>
 
         <h3>3. Storage and Protection</h3>
-        <p>In this current prototype, registration information is stored in the browser's local storage on the device and browser where the account is created. It is not automatically available on another device or browser. Anyone with access to that browser or device may be able to access locally stored information. Do not use real or highly sensitive personal information in a demonstration or testing environment.</p>
-        <p>When the system is connected to a production database, appropriate technical and organizational safeguards should be implemented to protect personal information against unauthorized access, loss, alteration, or disclosure.</p>
+        <p>Your registration information is stored securely in the Bayanihan Hub database with password hashing and access-control safeguards to protect personal information against unauthorized access, loss, alteration, or disclosure.</p>
 
         <h3>4. Sharing of Information</h3>
-        <p>Personal information should only be accessed by authorized Bayanihan Hub administrators or personnel who need it to perform community coordination and system administration tasks. Information should not be sold or disclosed to unrelated parties. It may be disclosed when required by applicable law or with the user's appropriate authorization.</p>
+        <p>Personal information is only accessed by authorized Bayanihan Hub administrators or personnel who need it to perform community coordination and system administration tasks. Information is never sold or disclosed to unrelated parties unless required by applicable law or with your explicit authorization.</p>
 
         <h3>5. Data Retention and Deletion</h3>
-        <p>Information should be kept only for as long as it is needed for the purposes described in this policy or as required by applicable rules. Because this prototype uses browser local storage, clearing browser data may remove stored records. Contact the system administrator for assistance with account information or records.</p>
+        <p>Information is retained only for as long as needed for community coordination and record-keeping purposes. You may contact the system administrator for assistance with account records or deletion requests.</p>
 
         <h3>6. Your Choices and Rights</h3>
-        <p>You are responsible for providing accurate information. You may contact the system administrator to ask about your personal information, request correction of inaccurate details, or raise a concern about how your information is used, subject to applicable laws and system procedures.</p>
+        <p>You are responsible for providing accurate information. You may update your profile details through your User Dashboard or contact the system administrator to raise any concern regarding how your information is used.</p>
 
         <h3>7. Changes to This Policy</h3>
-        <p>This Privacy Policy may be updated when Bayanihan Hub features or data-handling practices change. The latest version should be made available through the registration page.</p>
+        <p>This Privacy Policy may be updated when Bayanihan Hub features or data-handling practices change. The latest version will always be available through the registration page.</p>
 
         <h3>8. Contact</h3>
-        <p>For questions, concerns, or requests about this Privacy Policy or your personal information, please contact the Bayanihan Hub system administrator through the appropriate community or system communication channel.</p>
+        <p>For questions, concerns, or requests about this Privacy Policy or your personal information, please contact the Bayanihan Hub system administrator through the official community communication channel.</p>
 
         <div class="privacy-modal-footer">
             <button type="button" class="privacy-done" id="privacyDone">Close</button>

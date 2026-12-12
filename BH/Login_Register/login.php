@@ -24,46 +24,51 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $messageType = 'error';
     } else {
         $stmt = $conn->prepare("SELECT id, first_name, middle_name, last_name, email, account_type, role, status, password FROM users WHERE email = ? LIMIT 1");
-$stmt->bind_param("s", $email);
-$stmt->execute();
-$result = $stmt->get_result();
-$user = $result->fetch_assoc();
-$stmt->close();
+        $stmt->bind_param("s", $email);
+        $stmt->execute();
+        $result = $stmt->get_result();
+        $user = $result->fetch_assoc();
+        $stmt->close();
 
-if (!$user || !password_verify($password, $user['password'])) {
-    $message = 'Invalid email address or password. Please check your credentials.';
-    $messageType = 'error';
-} elseif (strtolower(trim($user['status'])) !== 'active') {
-    $message = 'Your account is currently inactive. Please contact the administrator.';
-    $messageType = 'error';
-} else {
-    // Record login timestamp
-    $updateLogin = $conn->prepare("UPDATE users SET last_login = NOW() WHERE id = ?");
-    $updateLogin->bind_param("i", $user['id']);
-    $updateLogin->execute();
-    $updateLogin->close();
+        if (!$user || !password_verify($password, $user['password'])) {
+            $message = 'Invalid email address or password. Please check your credentials.';
+            $messageType = 'error';
+        } elseif (strtolower(trim($user['status'])) !== 'active') {
+            $message = 'Your account is currently inactive. Please contact the administrator.';
+            $messageType = 'error';
+        } else {
+            // Regenerate session ID to prevent session fixation attacks
+            session_regenerate_id(true);
 
-    // Save user info in PHP Session
-    $fullName = trim(implode(' ', array_filter([
-        $user['first_name'],
-        $user['middle_name'],
-        $user['last_name']
-    ])));
+            // Record login timestamp
+            $updateLogin = $conn->prepare("UPDATE users SET last_login = NOW() WHERE id = ?");
+            $updateLogin->bind_param("i", $user['id']);
+            $updateLogin->execute();
+            $updateLogin->close();
 
-    $_SESSION['user_id']      = $user['id'];
-    $_SESSION['user_name']    = $fullName;
-    $_SESSION['user_email']   = $user['email'];
-    $_SESSION['account_type'] = $user['account_type'];
-    $_SESSION['user_role']    = strtolower(trim($user['role']));
+            // Save user info in PHP Session
+            $fullName = trim(implode(' ', array_filter([
+                $user['first_name'],
+                $user['middle_name'],
+                $user['last_name']
+            ])));
 
-    // Redirect based on role
-    if ($_SESSION['user_role'] === 'admin') {
-        header("Location: ../Admin_Dashboard/dashboard_profile/admindashboard.php");
-    } else {
-        header("Location: ../User_Dashboard/user_profile_page/userdashboard.php");
-    }
-    exit;
-}
+            $normalizedRole = strtolower(trim($user['role']));
+
+            $_SESSION['user_id']      = $user['id'];
+            $_SESSION['user_name']    = $fullName;
+            $_SESSION['user_email']   = $user['email'];
+            $_SESSION['account_type'] = ($normalizedRole === 'admin') ? 'Admin' : 'User';
+            $_SESSION['user_role']    = $normalizedRole;
+
+            // Redirect based on role
+            if ($_SESSION['user_role'] === 'admin') {
+                header("Location: ../Admin_Dashboard/dashboard_profile/admindashboard.php");
+            } else {
+                header("Location: ../User_Dashboard/user_profile_page/userdashboard.php");
+            }
+            exit;
+        }
     }
 }
 ?>
@@ -142,8 +147,7 @@ if (!$user || !password_verify($password, $user['password'])) {
                 <div id="message"
                     class="message <?php echo htmlspecialchars($messageType); ?>"
                     role="alert"
-                    aria-live="polite"><?php echo htmlspecialchars($message); ?>
-                </div>
+                    aria-live="polite"><?php echo htmlspecialchars($message); ?></div>
 
 
                 <form id="loginForm" method="POST" action="" autocomplete="on">
@@ -161,6 +165,7 @@ if (!$user || !password_verify($password, $user['password'])) {
                             name="email"
                             placeholder="Enter your email address"
                             autocomplete="username"
+                            value="<?php echo htmlspecialchars($_POST['email'] ?? ''); ?>"
                             required
                         >
 

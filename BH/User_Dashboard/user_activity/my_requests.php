@@ -3,50 +3,46 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
-// 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER
+// 2. FETCH LATEST USER PROFILE DETAILS & USER NAME MAP FOR ASSIGNED RESPONDERS
+$userNameMap = [];
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
-    if ($userStmt) {
-        $userStmt->bind_param("i", $userId);
-        $userStmt->execute();
-        $userRes = $userStmt->get_result();
-        if ($uRow = $userRes->fetch_assoc()) {
+    $allUsersRes = $conn->query("SELECT id, first_name, middle_name, last_name FROM users");
+    if ($allUsersRes) {
+        while ($uRow = $allUsersRes->fetch_assoc()) {
+            $uid = (int)$uRow['id'];
             $fullName = trim(implode(' ', array_filter([
                 $uRow['first_name'] ?? '',
                 $uRow['middle_name'] ?? '',
                 $uRow['last_name'] ?? ''
             ])));
-            if ($fullName !== '') {
+            $userNameMap[$uid] = $fullName !== '' ? $fullName : "User #{$uid}";
+
+            if ($uid === $userId && $fullName !== '') {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
-        $userStmt->close();
     }
 } catch (Throwable $e) {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
 
 // 3. FETCH USER'S SUBMITTED ASSISTANCE REQUESTS FROM MYSQL
@@ -56,7 +52,7 @@ $pendingRequests = 0;
 $completedRequests = 0;
 
 try {
-    $sql = "SELECT id, reference_code, request_type, urgency, description, location, status, admin_notes, created_at
+    $sql = "SELECT id, reference_code, request_type, urgency, description, location, status, admin_notes, assigned_user_ids, created_at
             FROM assistance_requests
             WHERE user_id = ?
             ORDER BY created_at DESC, id DESC";
@@ -74,19 +70,32 @@ try {
             }
 
             $statusClassMap = [
-                'Pending'     => 'pending',
-                'Approved'    => 'approved',
-                'Rejected'    => 'rejected',
-                'In Progress' => 'in-progress',
-                'Completed'   => 'completed'
+                'Pending'          => 'pending',
+                'Approved'         => 'approved',
+                'Rejected'         => 'rejected',
+                'In Progress'      => 'in-progress',
+                'For Verification' => 'in-progress',
+                'Completed'        => 'completed'
             ];
             $statusClass = $statusClassMap[$statusRaw] ?? 'pending';
 
             $totalRequests++;
-            if ($statusRaw === 'Pending') {
+            if (in_array($statusRaw, ['Pending', 'Approved', 'In Progress', 'For Verification'], true)) {
                 $pendingRequests++;
             } elseif ($statusRaw === 'Completed') {
                 $completedRequests++;
+            }
+
+            // Resolve assigned community responders
+            $assignedNames = [];
+            $rawAssigned = trim((string)($row['assigned_user_ids'] ?? ''));
+            if ($rawAssigned !== '') {
+                foreach (explode(',', $rawAssigned) as $idPart) {
+                    $aid = (int)trim($idPart);
+                    if ($aid > 0 && isset($userNameMap[$aid])) {
+                        $assignedNames[] = $userNameMap[$aid];
+                    }
+                }
             }
 
             $createdAt = $row['created_at'] ?? '';
@@ -96,14 +105,16 @@ try {
                 : 'BH-AR' . str_pad((string)$reqId, 3, '0', STR_PAD_LEFT);
 
             $myRequests[] = [
-                'displayId'    => $displayId,
-                'category'     => $row['request_type'] ?? 'General Assistance',
-                'urgency'      => $row['urgency'] ?? 'Normal',
-                'dateLabel'    => $ts ? date('F d, Y', $ts) : '—',
-                'description'  => $row['description'] ?? '',
-                'adminRemarks' => trim((string)($row['admin_notes'] ?? '')),
-                'status'       => $statusRaw,
-                'statusClass'  => $statusClass
+                'displayId'     => $displayId,
+                'category'      => $row['request_type'] ?? 'General Assistance',
+                'urgency'       => $row['urgency'] ?? 'Normal',
+                'location'      => trim((string)($row['location'] ?? '')),
+                'dateLabel'     => $ts ? date('F d, Y', $ts) : '—',
+                'description'   => $row['description'] ?? '',
+                'adminRemarks'  => trim((string)($row['admin_notes'] ?? '')),
+                'assignedNames' => $assignedNames,
+                'status'        => $statusRaw,
+                'statusClass'   => $statusClass
             ];
         }
         $stmt->close();
@@ -236,9 +247,9 @@ try {
                 <article class="stat-card">
                     <div class="stat-icon">◷</div>
                     <div class="stat-info">
-                        <h3>Pending Requests</h3>
+                        <h3>Pending / Active</h3>
                         <div class="stat-number" id="pendingRequests"><?php echo $pendingRequests; ?></div>
-                        <p>Waiting for administrator review</p>
+                        <p>Awaiting review or in progress</p>
                     </div>
                 </article>
 
@@ -263,9 +274,10 @@ try {
                         <option value="all">All Statuses</option>
                         <option value="Pending">Pending</option>
                         <option value="Approved">Approved</option>
-                        <option value="Rejected">Rejected</option>
                         <option value="In Progress">In Progress</option>
+                        <option value="For Verification">For Verification</option>
                         <option value="Completed">Completed</option>
+                        <option value="Rejected">Rejected</option>
                     </select>
                 </div>
 
@@ -287,15 +299,26 @@ try {
                                     <td class="request-id"><?php echo htmlspecialchars($req['displayId']); ?></td>
                                     <td>
                                         <?php echo htmlspecialchars($req['category']); ?>
-                                        <div style="font-size:12px; color:#666; margin-top:2px;">
+                                        <div style="font-size:12px; color:#607b9d; margin-top:2px;">
                                             Urgency: <?php echo htmlspecialchars($req['urgency']); ?>
                                         </div>
                                     </td>
                                     <td><?php echo htmlspecialchars($req['dateLabel']); ?></td>
                                     <td class="request-detail">
                                         <?php echo nl2br(htmlspecialchars($req['description'])); ?>
+                                        <?php if ($req['location'] !== ''): ?>
+                                            <div style="margin-top:6px; font-size:12px; color:#607b9d;">
+                                                <strong>Location:</strong> <?php echo htmlspecialchars($req['location']); ?>
+                                            </div>
+                                        <?php endif; ?>
+                                        <?php if (!empty($req['assignedNames'])): ?>
+                                            <div style="margin-top:6px; font-size:12px; color:#07834d;">
+                                                <strong>Assigned Responders:</strong>
+                                                <?php echo htmlspecialchars(implode(', ', $req['assignedNames'])); ?>
+                                            </div>
+                                        <?php endif; ?>
                                         <?php if ($req['adminRemarks'] !== ''): ?>
-                                            <div style="margin-top:8px; padding:8px 10px; background:#f4f7fa; border-left:3px solid #2b6cb0; border-radius:4px; font-size:13px; color:#1e3a5f;">
+                                            <div style="margin-top:8px; padding:8px 10px; background:#edf6fb; border-left:3px solid #07539b; border-radius:4px; font-size:12px; color:#123b68;">
                                                 <strong>Administrator Remarks:</strong>
                                                 <?php echo nl2br(htmlspecialchars($req['adminRemarks'])); ?>
                                             </div>
@@ -312,7 +335,7 @@ try {
                     </table>
                 </div>
 
-                <div class="empty-state" id="emptyState">
+                <div class="empty-state" id="emptyState" <?php echo !empty($myRequests) ? 'hidden' : ''; ?>>
                     <strong>No requests found</strong>
                     <?php if (empty($myRequests)): ?>
                         You have not submitted any assistance requests yet. Click "Request Assistance" in the menu to submit one.

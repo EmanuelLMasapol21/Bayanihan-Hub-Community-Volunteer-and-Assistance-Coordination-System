@@ -2,6 +2,7 @@
     const searchInput = document.getElementById('activitySearch');
     const categoryFilter = document.getElementById('categoryFilter');
     const cards = Array.from(document.querySelectorAll('.activity-card'));
+    const activityGrid = document.getElementById('activityGrid');
     const emptyState = document.getElementById('emptyState');
 
     function filterActivities() {
@@ -21,7 +22,12 @@
             }
         });
 
+        if (activityGrid) {
+            activityGrid.hidden = visibleCount === 0;
+        }
+
         if (emptyState) {
+            emptyState.hidden = visibleCount !== 0;
             emptyState.style.display = visibleCount === 0 ? 'block' : 'none';
         }
     }
@@ -33,6 +39,5 @@
         categoryFilter.addEventListener('change', filterActivities);
     }
 
-    // Run immediately on page load so empty state shows if no activities exist in MySQL
     filterActivities();
 })();

@@ -16,7 +16,6 @@ const textFields = [
     "middleName",
     "birthDate",
     "gender",
-    "userRole",
     "address",
     "email",
     "phone",
@@ -57,13 +56,16 @@ function loadProfile() {
     updateProfileDisplay();
 }
 
-// ADD VOLUNTEER SKILL
-function addSkill() {
+// ADD SKILL
+function addSkill(silent) {
+    if (!skillInput) return;
     const skill = skillInput.value.trim();
 
     if (skill === "") {
-        alert("Please enter a skill first.");
-        skillInput.focus();
+        if (!silent) {
+            alert("Please enter a skill first.");
+            skillInput.focus();
+        }
         return;
     }
 
@@ -72,7 +74,9 @@ function addSkill() {
     });
 
     if (exists) {
-        alert("This skill has already been added.");
+        if (!silent) {
+            alert("This skill has already been added.");
+        }
         skillInput.value = "";
         return;
     }
@@ -83,15 +87,18 @@ function addSkill() {
 }
 
 // ALLOW ENTER KEY TO ADD SKILL
-skillInput.addEventListener("keydown", function (event) {
-    if (event.key === "Enter") {
-        event.preventDefault();
-        addSkill();
-    }
-});
+if (skillInput) {
+    skillInput.addEventListener("keydown", function (event) {
+        if (event.key === "Enter") {
+            event.preventDefault();
+            addSkill(false);
+        }
+    });
+}
 
 // DISPLAY SKILLS
 function renderSkills() {
+    if (!skillsList) return;
     skillsList.innerHTML = "";
     syncSkillsHiddenInput();
 
@@ -132,17 +139,19 @@ function removeSkill(index) {
     renderSkills();
 }
 
-// UPDATE HEADER NAME, ROLE, AND AVATAR PREVIEW
+// UPDATE HEADER NAME AND AVATAR PREVIEW
 function updateProfileDisplay() {
-    const firstName = document.getElementById("firstName").value.trim();
-    const middleName = document.getElementById("middleName").value.trim();
-    const lastName = document.getElementById("lastName").value.trim();
-    const roleVal = document.getElementById("userRole").value;
+    const firstNameEl = document.getElementById("firstName");
+    const middleNameEl = document.getElementById("middleName");
+    const lastNameEl = document.getElementById("lastName");
+
+    const firstName = firstNameEl ? firstNameEl.value.trim() : "";
+    const middleName = middleNameEl ? middleNameEl.value.trim() : "";
+    const lastName = lastNameEl ? lastNameEl.value.trim() : "";
 
     const fullName = [firstName, middleName, lastName].filter(Boolean).join(" ");
-    const displayName = fullName || "Registered User";
+    const displayName = fullName || "Community User";
     const initial = firstName ? firstName.charAt(0).toUpperCase() : "U";
-    const roleLabel = roleVal === "Both" ? "Resident and Volunteer" : (roleVal || "Community Member");
 
     const headerNameEl = document.getElementById("headerName");
     const headerAvatarEl = document.getElementById("headerAvatar");
@@ -150,23 +159,53 @@ function updateProfileDisplay() {
 
     if (headerNameEl) headerNameEl.textContent = displayName;
     if (headerAvatarEl) headerAvatarEl.textContent = initial;
-    if (headerRoleEl) headerRoleEl.textContent = roleLabel;
+    if (headerRoleEl) headerRoleEl.textContent = "Community User";
 }
 
 // VALIDATE & SUBMIT TO MYSQL
-form.addEventListener("submit", function (event) {
-    const firstName = document.getElementById("firstName").value.trim();
-    const lastName = document.getElementById("lastName").value.trim();
-    const email = document.getElementById("email").value.trim();
+if (form) {
+    form.addEventListener("submit", function (event) {
+        const firstName = document.getElementById("firstName").value.trim();
+        const lastName = document.getElementById("lastName").value.trim();
+        const email = document.getElementById("email").value.trim();
+        const phone = document.getElementById("phone").value.replace(/[\s\-]/g, "").trim();
+        const emergencyPhone = document.getElementById("emergencyPhone").value.replace(/[\s\-]/g, "").trim();
 
-    if (!firstName || !lastName || !email) {
-        event.preventDefault();
-        alert("First Name, Last Name, and Email Address are required.");
-        return;
-    }
+        if (!firstName || !lastName || !email) {
+            event.preventDefault();
+            alert("First Name, Last Name, and Email Address are required.");
+            return;
+        }
 
-    syncSkillsHiddenInput();
-});
+        const phMobileRegex = /^(09\d{9}|\+639\d{9})$/;
+        if (phone !== "" && !phMobileRegex.test(phone)) {
+            event.preventDefault();
+            alert("Please enter a valid Philippine mobile number (e.g., 09171234567).");
+            document.getElementById("phone").focus();
+            return;
+        }
+
+        if (emergencyPhone !== "" && !phMobileRegex.test(emergencyPhone)) {
+            event.preventDefault();
+            alert("Please enter a valid Philippine emergency contact number (e.g., 09171234567).");
+            document.getElementById("emergencyPhone").focus();
+            return;
+        }
+
+        // Capture any typed skill even if the user didn't click "+ Add Skill" first
+        if (skillInput && skillInput.value.trim() !== "") {
+            addSkill(true);
+        }
+
+        syncSkillsHiddenInput();
+
+        const saveBtn = form.querySelector(".btn-save");
+        if (saveBtn) {
+            saveBtn.disabled = true;
+            saveBtn.textContent = "Saving...";
+        }
+    });
+}
 
 // RESET TO LAST SAVED PROFILE FROM SERVER
 function resetProfile() {
@@ -184,13 +223,15 @@ function resetProfile() {
     }
 }
 
-// UPDATE NAME & ROLE PREVIEW WHILE TYPING
-document.getElementById("firstName").addEventListener("input", updateProfileDisplay);
-document.getElementById("middleName").addEventListener("input", updateProfileDisplay);
-document.getElementById("lastName").addEventListener("input", updateProfileDisplay);
-document.getElementById("userRole").addEventListener("change", updateProfileDisplay);
+// UPDATE NAME PREVIEW WHILE TYPING
+["firstName", "middleName", "lastName"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) {
+        el.addEventListener("input", updateProfileDisplay);
+    }
+});
 
-// AUTO-HIDE SERVER FLASH BANNER AFTER 4 SECONDS
+// AUTO-HIDE SERVER FLASH BANNER AFTER 4.5 SECONDS
 if (successMessage && successMessage.classList.contains("show")) {
     setTimeout(function () {
         successMessage.classList.remove("show");

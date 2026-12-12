@@ -3,24 +3,24 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
 // 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -35,10 +35,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
         $userStmt->close();
     }
@@ -46,21 +42,21 @@ try {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
 
-// 3. FETCH USER'S ATTENDANCE RECORDS FROM MYSQL
+// 3. FETCH USER'S ATTENDANCE RECORDS FROM MYSQL (time_in & scan_method)
 $attendanceRecords = [];
 $uniqueAttendedActivityIds = [];
 $completedMap = [];
 
 try {
-    $attSql = "SELECT att.id, att.activity_id, att.check_in_time, att.method, att.status,
+    $attSql = "SELECT att.id, att.activity_id, att.time_in, att.scan_method, att.status,
                       a.title AS activity_title, a.location, a.activity_date, a.qr_code_token
                FROM attendance_records att
                INNER JOIN activities a ON att.activity_id = a.id
                WHERE att.user_id = ?
-               ORDER BY att.check_in_time DESC, att.id DESC";
+               ORDER BY att.time_in DESC, att.id DESC";
     $attStmt = $conn->prepare($attSql);
     if ($attStmt) {
         $attStmt->bind_param("i", $userId);
@@ -73,33 +69,36 @@ try {
             $uniqueAttendedActivityIds[$actId] = true;
 
             $codeStr = strtoupper(trim((string)($row['qr_code_token'] ?: ('BH-ACT-' . str_pad((string)$actId, 3, '0', STR_PAD_LEFT)))));
-            $ts = !empty($row['check_in_time']) ? strtotime($row['check_in_time']) : false;
+            $ts = !empty($row['time_in']) ? strtotime($row['time_in']) : false;
 
             $dateLabel = $ts ? date('F j, Y', $ts) : (!empty($row['activity_date']) ? date('F j, Y', strtotime($row['activity_date'])) : '—');
             $timeLabel = $ts ? date('g:i:s A', $ts) : '—';
+            $scanMethod = trim((string)($row['scan_method'] ?? 'QR Scan'));
+            if ($scanMethod === '') $scanMethod = 'QR Scan';
 
             $attendanceRecords[] = [
-                'id'           => $attId,
-                'displayId'    => 'BH-AT' . str_pad((string)$attId, 3, '0', STR_PAD_LEFT),
-                'activityId'   => $actId,
-                'code'         => $codeStr,
-                'activity'     => $row['activity_title'] ?? 'Community Activity',
-                'location'     => $row['location'] ?? 'Barangay Hall',
-                'method'       => $row['method'] ?? 'QR Scan',
-                'status'       => $row['status'] ?? 'Present',
-                'date'         => $dateLabel,
-                'time'         => $timeLabel
+                'id'         => $attId,
+                'displayId'  => 'BH-AT' . str_pad((string)$attId, 3, '0', STR_PAD_LEFT),
+                'activityId' => $actId,
+                'code'       => $codeStr,
+                'activity'   => $row['activity_title'] ?? 'Community Activity',
+                'location'   => $row['location'] ?? 'Barangay Hall',
+                'method'     => $scanMethod,
+                'status'     => $row['status'] ?? 'Present',
+                'date'       => $dateLabel,
+                'time'       => $timeLabel
             ];
 
-            if (!isset($completedMap[$actId])) {
-                $completedMap[$actId] = [
+            $mapKey = 'act_' . $actId;
+            if (!isset($completedMap[$mapKey])) {
+                $completedMap[$mapKey] = [
                     'activityId' => $actId,
                     'code'       => $codeStr,
                     'activity'   => $row['activity_title'] ?? 'Community Activity',
                     'location'   => $row['location'] ?? 'Barangay Hall',
                     'date'       => $dateLabel,
                     'time'       => $timeLabel,
-                    'recordType' => 'Volunteer Attendance (' . ($row['method'] ?? 'QR Scan') . ')'
+                    'recordType' => 'Attendance Recorded (' . $scanMethod . ')'
                 ];
             }
         }
@@ -109,14 +108,15 @@ try {
     $attendanceRecords = [];
 }
 
-// 4. ALSO INCLUDE ASSIGNMENTS MARKED 'Completed' IN activity_participants OR activities
+// 4. INCLUDE ASSIGNED ACTIVITIES MARKED 'Completed' OR PAST THEIR SCHEDULED END TIME
 try {
-    $compSql = "SELECT a.id, a.title, a.location, a.activity_date, a.start_time, a.qr_code_token,
+    $compSql = "SELECT a.id, a.title, a.location, a.activity_date, a.start_time, a.end_time, a.qr_code_token,
                        ap.status AS participant_status, a.status AS activity_status
                 FROM activity_participants ap
                 INNER JOIN activities a ON ap.activity_id = a.id
                 WHERE ap.user_id = ?
-                  AND (ap.status = 'Completed' OR a.status = 'Completed')
+                  AND ap.status != 'Cancelled'
+                  AND a.status != 'Cancelled'
                 ORDER BY a.activity_date DESC, a.id DESC";
     $compStmt = $conn->prepare($compSql);
     if ($compStmt) {
@@ -126,23 +126,73 @@ try {
 
         while ($cRow = $compRes->fetch_assoc()) {
             $actId = (int)$cRow['id'];
-            if (!isset($completedMap[$actId])) {
-                $codeStr = strtoupper(trim((string)($cRow['qr_code_token'] ?: ('BH-ACT-' . str_pad((string)$actId, 3, '0', STR_PAD_LEFT)))));
-                $dateLabel = !empty($cRow['activity_date']) ? date('F j, Y', strtotime($cRow['activity_date'])) : '—';
-                $timeLabel = !empty($cRow['start_time']) ? date('g:i A', strtotime($cRow['start_time'])) : 'Completed';
+            $pStatus = trim((string)($cRow['participant_status'] ?? ''));
+            $aStatus = trim((string)($cRow['activity_status'] ?? ''));
 
-                $completedMap[$actId] = [
-                    'activityId' => $actId,
-                    'code'       => $codeStr,
-                    'activity'   => $cRow['title'] ?? 'Community Activity',
-                    'location'   => $cRow['location'] ?? 'Barangay Hall',
-                    'date'       => $dateLabel,
-                    'time'       => $timeLabel,
-                    'recordType' => 'Completed Volunteer Assignment'
-                ];
+            $isPast = false;
+            if (!empty($cRow['activity_date'])) {
+                $datePart = substr(trim((string)$cRow['activity_date']), 0, 10);
+                $timePart = !empty($cRow['end_time']) ? trim((string)$cRow['end_time']) : '23:59:59';
+                $endTs = strtotime($datePart . ' ' . $timePart);
+                $isPast = ($endTs !== false && $endTs < time());
+            }
+
+            if ($pStatus === 'Completed' || $aStatus === 'Completed' || $isPast) {
+                $mapKey = 'act_' . $actId;
+                if (!isset($completedMap[$mapKey])) {
+                    $codeStr = strtoupper(trim((string)($cRow['qr_code_token'] ?: ('BH-ACT-' . str_pad((string)$actId, 3, '0', STR_PAD_LEFT)))));
+                    $dateLabel = !empty($cRow['activity_date']) ? date('F j, Y', strtotime($cRow['activity_date'])) : '—';
+                    $timeLabel = !empty($cRow['start_time']) ? date('g:i A', strtotime($cRow['start_time'])) : 'Completed';
+
+                    $completedMap[$mapKey] = [
+                        'activityId' => $actId,
+                        'code'       => $codeStr,
+                        'activity'   => $cRow['title'] ?? 'Community Activity',
+                        'location'   => $cRow['location'] ?? 'Barangay Hall',
+                        'date'       => $dateLabel,
+                        'time'       => $timeLabel,
+                        'recordType' => 'Completed Community Activity'
+                    ];
+                }
             }
         }
         $compStmt->close();
+    }
+} catch (Throwable $e) {
+    // Keep existing map if query fails
+}
+
+// 5. INCLUDE COMPLETED ASSISTANCE REQUEST ASSIGNMENTS
+try {
+    $reqCompSql = "SELECT id, reference_code, request_type, location, created_at
+                   FROM assistance_requests
+                   WHERE FIND_IN_SET(?, REPLACE(IFNULL(assigned_user_ids, ''), ' ', '')) > 0
+                     AND status = 'Completed'
+                   ORDER BY created_at DESC, id DESC";
+    $reqCompStmt = $conn->prepare($reqCompSql);
+    if ($reqCompStmt) {
+        $reqCompStmt->bind_param("i", $userId);
+        $reqCompStmt->execute();
+        $reqCompRes = $reqCompStmt->get_result();
+
+        while ($rRow = $reqCompRes->fetch_assoc()) {
+            $reqId = (int)$rRow['id'];
+            $refCode = !empty($rRow['reference_code'])
+                ? $rRow['reference_code']
+                : 'BH-AR' . str_pad((string)$reqId, 3, '0', STR_PAD_LEFT);
+            $dateLabel = !empty($rRow['created_at']) ? date('F j, Y', strtotime($rRow['created_at'])) : '—';
+
+            $completedMap['req_' . $reqId] = [
+                'activityId' => $reqId,
+                'code'       => $refCode,
+                'activity'   => ($rRow['request_type'] ?? 'Assistance Response') . ' (Assistance Assignment)',
+                'location'   => $rRow['location'] ?? 'Barangay',
+                'date'       => $dateLabel,
+                'time'       => 'Verified Completed',
+                'recordType' => 'Completed Assistance Response'
+            ];
+        }
+        $reqCompStmt->close();
     }
 } catch (Throwable $e) {
     // Keep existing map if query fails
@@ -167,7 +217,7 @@ $participationPayload = [
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>My Participation | Bayanihan Hub</title>
-<link rel="stylesheet" href="my_participation.css">
+<link rel="stylesheet" href="my_participation.css?v=2">
 </head>
 <body>
 <div class="page">
@@ -237,7 +287,7 @@ $participationPayload = [
 
 <section class="section-panel">
     <div class="section-heading">
-        <h3>Volunteer Attendance Records</h3>
+        <h3>Participation Attendance Records</h3>
         <span class="status status-attended">Attendance History</span>
     </div>
     <p class="section-description">Your successful QR and manual attendance check-ins appear here, including the activity name, date, and time.</p>
@@ -248,7 +298,7 @@ $participationPayload = [
     <div class="section-heading">
         <h3>Previous Assignments and Completed Activities</h3>
     </div>
-    <p class="section-description">Activities with a recorded attendance check-in or completed volunteer status are listed here as your participation history.</p>
+    <p class="section-description">Activities with a recorded attendance check-in or completed assignment status are listed here as your participation history.</p>
     <div class="records-list" id="completedActivities"></div>
 </section>
 

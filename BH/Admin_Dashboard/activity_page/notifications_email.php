@@ -5,12 +5,13 @@ require_once '../../db_connect.php';
 require_once '../../send_otp.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -35,6 +36,13 @@ function recordNotificationLog($conn, $adminId, $action, $details) {
     }
 }
 
+function normalizeNotifType($rawType) {
+    $clean = trim((string)$rawType);
+    if ($clean === 'Assistance Request Decision') return 'Assistance Request Update';
+    if ($clean === 'Volunteer Assignment') return 'Activity Assignment';
+    return $clean !== '' ? $clean : 'General Announcement';
+}
+
 // 2. ENSURE OPTIONAL METADATA COLUMNS EXIST ON notifications TABLE
 $hasMetaColumns = false;
 try {
@@ -52,14 +60,14 @@ try {
     $hasMetaColumns = false;
 }
 
-// 3. HANDLE CREATE & DELETE NOTIFICATION ACTIONS
+// 3. HANDLE CREATE NOTIFICATION ACTION (NO DELETE ALLOWED)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $formAction = $_POST['form_action'] ?? '';
 
     if ($formAction === 'send_notification') {
-        $notifType      = trim($_POST['notification_type'] ?? '');
+        $notifType      = normalizeNotifType($_POST['notification_type'] ?? '');
         $deliveryMethod = trim($_POST['delivery_method'] ?? 'Announcement');
-        $subject        = trim($_POST['subject'] ?? '');
+        $subject        = trim(preg_replace('/\s+/', ' ', $_POST['subject'] ?? ''));
         $messageBody    = trim($_POST['message'] ?? '');
         $recipientIds   = $_POST['recipient_ids'] ?? [];
 
@@ -70,133 +78,131 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             return $id > 0;
         })));
 
+        $allowedTypes = [
+            'Assistance Request Update',
+            'Activity Assignment',
+            'Activity Reminder',
+            'Schedule Change',
+            'General Announcement'
+        ];
+        if (!in_array($notifType, $allowedTypes, true)) {
+            $notifType = 'General Announcement';
+        }
+
         $allowedMethods = ['Announcement', 'Email', 'Both'];
         if (!in_array($deliveryMethod, $allowedMethods, true)) {
             $deliveryMethod = 'Announcement';
         }
 
-        if ($notifType === '' || $subject === '' || $messageBody === '') {
-            $flashMessage = 'Please complete the notification type, subject, and message.';
+        if ($subject === '' || $messageBody === '') {
+            $flashMessage = 'Please complete both the subject and message without blank spaces.';
             $flashType = 'error';
         } elseif (empty($cleanIds)) {
-            $flashMessage = 'Please select at least one recipient before sending.';
+            $flashMessage = 'Please select at least one community user recipient before sending.';
             $flashType = 'error';
         } else {
             try {
-                $createdTimestamp = date('Y-m-d H:i:s');
-                $insertedCount = 0;
-
-                if ($hasMetaColumns) {
-                    $insStmt = $conn->prepare(
-                        "INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at)
-                         VALUES (?, ?, ?, ?, ?, 0, ?)"
-                    );
-                } else {
-                    $insStmt = $conn->prepare(
-                        "INSERT INTO notifications (user_id, title, message, is_read, created_at)
-                         VALUES (?, ?, ?, 0, ?)"
-                    );
-                }
-
-                if ($insStmt) {
+                // Verify recipients are non-admin community users
+                $validRecipientIds = [];
+                $chkUser = $conn->prepare(
+                    "SELECT id FROM users WHERE id = ? AND LOWER(role) != 'admin' AND LOWER(account_type) != 'admin' LIMIT 1"
+                );
+                if ($chkUser) {
                     foreach ($cleanIds as $uid) {
-                        if ($hasMetaColumns) {
-                            $insStmt->bind_param("isssss", $uid, $subject, $notifType, $deliveryMethod, $messageBody, $createdTimestamp);
-                        } else {
-                            $insStmt->bind_param("isss", $uid, $subject, $messageBody, $createdTimestamp);
-                        }
-                        if ($insStmt->execute()) {
-                            $insertedCount++;
+                        $chkUser->bind_param("i", $uid);
+                        $chkUser->execute();
+                        if ($chkUser->get_result()->num_rows > 0) {
+                            $validRecipientIds[] = $uid;
                         }
                     }
-                    $insStmt->close();
+                    $chkUser->close();
                 }
 
-                if ($insertedCount > 0) {
-                    $emailsSent = 0;
-                    if ($deliveryMethod === 'Email' || $deliveryMethod === 'Both') {
-                        $emailsSent = sendBulkNotificationEmails($conn, $cleanIds, $notifType, $subject, $messageBody);
-                    }
-
-                    recordNotificationLog(
-                        $conn,
-                        $currentAdminId,
-                        'Sent community notification',
-                        "Sent \"{$subject}\" ({$notifType} - {$deliveryMethod}) to {$insertedCount} recipient(s)" . ($emailsSent > 0 ? " ({$emailsSent} emails delivered)" : "")
-                    );
-
-                    header("Location: notifications_email.php?msg=sent&count=" . $insertedCount . "&emailed=" . $emailsSent);
-                    exit;
-                } else {
-                    $flashMessage = 'Unable to save notifications. Please check your database connection.';
+                if (empty($validRecipientIds)) {
+                    $flashMessage = 'No valid community user recipients selected.';
                     $flashType = 'error';
+                } else {
+                    $createdTimestamp = date('Y-m-d H:i:s');
+                    $insertedCount = 0;
+
+                    if ($hasMetaColumns) {
+                        $insStmt = $conn->prepare(
+                            "INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at)
+                             VALUES (?, ?, ?, ?, ?, 0, ?)"
+                        );
+                    } else {
+                        $insStmt = $conn->prepare(
+                            "INSERT INTO notifications (user_id, title, message, is_read, created_at)
+                             VALUES (?, ?, ?, 0, ?)"
+                        );
+                    }
+
+                    if ($insStmt) {
+                        foreach ($validRecipientIds as $uid) {
+                            if ($hasMetaColumns) {
+                                $insStmt->bind_param("isssss", $uid, $subject, $notifType, $deliveryMethod, $messageBody, $createdTimestamp);
+                            } else {
+                                $insStmt->bind_param("isss", $uid, $subject, $messageBody, $createdTimestamp);
+                            }
+                            if ($insStmt->execute()) {
+                                $insertedCount++;
+                            }
+                        }
+                        $insStmt->close();
+                    }
+
+                    if ($insertedCount > 0) {
+                        $emailsSent = 0;
+                        if ($deliveryMethod === 'Email' || $deliveryMethod === 'Both') {
+                            $emailsSent = sendBulkNotificationEmails($conn, $validRecipientIds, $notifType, $subject, $messageBody);
+                        }
+
+                        recordNotificationLog(
+                            $conn,
+                            $currentAdminId,
+                            'Sent community notification',
+                            "Sent \"{$subject}\" ({$notifType} - {$deliveryMethod}) to {$insertedCount} user(s)" . ($emailsSent > 0 ? " ({$emailsSent} emails delivered)" : "")
+                        );
+
+                        header("Location: notifications_email.php?msg=sent&count=" . $insertedCount . "&emailed=" . $emailsSent);
+                        exit;
+                    } else {
+                        $flashMessage = 'Unable to save notifications right now.';
+                        $flashType = 'error';
+                    }
                 }
             } catch (Throwable $e) {
-                $flashMessage = 'Database error while sending notifications. Ensure the notifications table exists.';
+                $flashMessage = 'Database error while sending notifications.';
                 $flashType = 'error';
             }
         }
-    } elseif ($formAction === 'delete_notification') {
-        $delTitle     = $_POST['del_title'] ?? '';
-        $delMessage   = $_POST['del_message'] ?? '';
-        $delCreatedAt = $_POST['del_created_at'] ?? '';
-
-        if ($delTitle !== '' && $delCreatedAt !== '') {
-            try {
-                $delStmt = $conn->prepare("DELETE FROM notifications WHERE title = ? AND message = ? AND created_at = ?");
-                if ($delStmt) {
-                    $delStmt->bind_param("sss", $delTitle, $delMessage, $delCreatedAt);
-                    $delStmt->execute();
-                    $delStmt->close();
-
-                    recordNotificationLog(
-                        $conn,
-                        $currentAdminId,
-                        'Deleted notification record',
-                        "Deleted notification: \"{$delTitle}\""
-                    );
-
-                    header("Location: notifications_email.php?msg=deleted");
-                    exit;
-                }
-            } catch (Throwable $e) {
-                $flashMessage = 'Unable to delete notification record.';
-                $flashType = 'error';
-            }
-        }
+    } else {
+        $flashMessage = 'Action not permitted.';
+        $flashType = 'error';
     }
 }
 
-if (isset($_GET['msg'])) {
-    if ($_GET['msg'] === 'sent') {
-        $sentCount = (int)($_GET['count'] ?? 1);
-        $emailedCount = (int)($_GET['emailed'] ?? 0);
-        $flashMessage = $emailedCount > 0
-            ? "Notification saved for {$sentCount} recipient(s) and {$emailedCount} email(s) sent via PHPMailer!"
-            : "Notification saved and sent to {$sentCount} recipient(s)!";
-        $flashType = 'success';
-    } elseif ($_GET['msg'] === 'deleted') {
-        $flashMessage = 'Notification record has been permanently deleted.';
-        $flashType = 'success';
-    }
+if (isset($_GET['msg']) && $_GET['msg'] === 'sent') {
+    $sentCount = (int)($_GET['count'] ?? 1);
+    $emailedCount = (int)($_GET['emailed'] ?? 0);
+    $flashMessage = $emailedCount > 0
+        ? "Notification delivered to {$sentCount} user(s) and {$emailedCount} email(s) sent via SMTP!"
+        : "Notification saved and delivered to {$sentCount} user(s)!";
+    $flashType = 'success';
 }
 
-// 4. FETCH REGISTERED USERS FOR RECIPIENT SELECTION
+// 4. FETCH COMMUNITY USERS FOR RECIPIENT SELECTION (EXCLUDE ADMINS)
 $recipientsList = [];
 try {
     $userRes = $conn->query(
-        "SELECT id, first_name, middle_name, last_name, email, account_type, role, status
+        "SELECT id, first_name, middle_name, last_name, email, status
          FROM users
+         WHERE LOWER(role) != 'admin' AND LOWER(account_type) != 'admin'
          ORDER BY first_name ASC, last_name ASC"
     );
     if ($userRes) {
         while ($row = $userRes->fetch_assoc()) {
-            $isAdmin = (strtolower(trim($row['role'] ?? '')) === 'admin' || strtolower(trim($row['account_type'] ?? '')) === 'admin');
-            $accountTypeLabel = $isAdmin ? 'Admin' : ucfirst(strtolower(trim($row['account_type'] ?: 'Resident')));
-            if (!in_array($accountTypeLabel, ['Resident', 'Volunteer', 'Both', 'Admin'], true)) {
-                $accountTypeLabel = 'Resident';
-            }
-
+            $uid = (int)$row['id'];
             $fullName = trim(implode(' ', array_filter([
                 $row['first_name'] ?? '',
                 $row['middle_name'] ?? '',
@@ -204,11 +210,12 @@ try {
             ])));
 
             $recipientsList[] = [
-                'id'          => (int)$row['id'],
-                'name'        => $fullName !== '' ? $fullName : 'Unnamed User',
-                'email'       => trim($row['email'] ?? ''),
-                'accountType' => $accountTypeLabel,
-                'status'      => ucfirst(strtolower(trim($row['status'] ?: 'active')))
+                'id'          => $uid,
+                'displayId'   => 'BH-U' . str_pad((string)$uid, 3, '0', STR_PAD_LEFT),
+                'name'        => $fullName !== '' ? $fullName : "User #{$uid}",
+                'email'       => trim((string)($row['email'] ?? '')),
+                'accountType' => 'User',
+                'status'      => ucfirst(strtolower(trim((string)($row['status'] ?? 'active'))))
             ];
         }
     }
@@ -216,7 +223,7 @@ try {
     $recipientsList = [];
 }
 
-// 5. FETCH NOTIFICATION HISTORY GROUPED BY BATCH SEND
+// 5. FETCH NOTIFICATION HISTORY GROUPED BY BATCH SEND (COMMUNITY USERS ONLY)
 $notificationHistory = [];
 try {
     $metaSelect = $hasMetaColumns
@@ -224,9 +231,10 @@ try {
         : "'General Announcement' AS notification_type, 'Announcement' AS delivery_method,";
 
     $histSql = "SELECT n.id, n.user_id, n.title, {$metaSelect} n.message, n.created_at,
-                       u.first_name, u.middle_name, u.last_name, u.email, u.account_type, u.role
+                       u.first_name, u.middle_name, u.last_name, u.email
                 FROM notifications n
-                LEFT JOIN users u ON n.user_id = u.id
+                INNER JOIN users u ON n.user_id = u.id
+                WHERE LOWER(u.role) != 'admin' AND LOWER(u.account_type) != 'admin'
                 ORDER BY n.created_at DESC, n.id DESC
                 LIMIT 1000";
 
@@ -237,7 +245,7 @@ try {
         while ($row = $histRes->fetch_assoc()) {
             $titleText   = $row['title'] ?? 'Untitled Notification';
             $messageText = $row['message'] ?? '';
-            $typeText    = $row['notification_type'] ?? 'General Announcement';
+            $typeText    = normalizeNotifType($row['notification_type'] ?? 'General Announcement');
             $methodText  = $row['delivery_method'] ?? 'Announcement';
             $createdAt   = $row['created_at'] ?? '';
 
@@ -245,16 +253,16 @@ try {
 
             if (!isset($grouped[$batchKey])) {
                 $grouped[$batchKey] = [
-                    'batchKey'       => $batchKey,
-                    'firstId'        => (int)$row['id'],
-                    'title'          => $titleText,
-                    'type'           => $typeText,
-                    'method'         => $methodText,
-                    'message'        => $messageText,
-                    'rawCreatedAt'   => $createdAt,
-                    'dateLabel'      => $createdAt ? date('M d, Y', strtotime($createdAt)) : '—',
-                    'timeLabel'      => $createdAt ? date('h:i A', strtotime($createdAt)) : '—',
-                    'recipients'     => []
+                    'batchKey'     => $batchKey,
+                    'firstId'      => (int)$row['id'],
+                    'title'        => $titleText,
+                    'type'         => $typeText,
+                    'method'       => $methodText,
+                    'message'      => $messageText,
+                    'rawCreatedAt' => $createdAt,
+                    'dateLabel'    => $createdAt ? date('M d, Y', strtotime($createdAt)) : '—',
+                    'timeLabel'    => $createdAt ? date('h:i A', strtotime($createdAt)) : '—',
+                    'recipients'   => []
                 ];
             }
 
@@ -263,13 +271,12 @@ try {
                 $row['middle_name'] ?? '',
                 $row['last_name'] ?? ''
             ])));
-            $isRecAdmin = (strtolower(trim($row['role'] ?? '')) === 'admin' || strtolower(trim($row['account_type'] ?? '')) === 'admin');
 
             $grouped[$batchKey]['recipients'][] = [
                 'id'    => (int)$row['user_id'],
                 'name'  => $recName !== '' ? $recName : 'User #' . (int)$row['user_id'],
-                'email' => trim($row['email'] ?? ''),
-                'role'  => $isRecAdmin ? 'Admin' : ucfirst(strtolower(trim($row['account_type'] ?: 'Resident')))
+                'email' => trim((string)($row['email'] ?? '')),
+                'role'  => 'User'
             ];
         }
     }
@@ -284,8 +291,6 @@ try {
 } catch (Throwable $e) {
     $notificationHistory = [];
 }
-
-$openEmailBatch = trim($_GET['email_batch'] ?? '');
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -293,7 +298,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Notifications and Email | Bayanihan Hub</title>
-<link rel="stylesheet" href="notifications_email.css">
+<link rel="stylesheet" href="notifications_email.css?v=2">
 </head>
 
 <body>
@@ -346,11 +351,11 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
 
     <div class="heading">
         <h2>Notifications and Email</h2>
-        <p>Send announcements and email notifications to residents and volunteers.</p>
+        <p>Send in-app announcements and email notifications directly to registered community users.</p>
     </div>
 
     <?php if ($flashMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
+        <div role="alert" style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
             ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
             : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
             <?php echo htmlspecialchars($flashMessage); ?>
@@ -370,7 +375,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
         <article class="stat-card">
             <div class="stat-icon">▣</div>
             <div class="stat-info">
-                <h3>Announcements</h3>
+                <h3>In-App Announcements</h3>
                 <div class="stat-number" id="totalAnnouncements">0</div>
             </div>
         </article>
@@ -378,7 +383,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
         <article class="stat-card">
             <div class="stat-icon">✓</div>
             <div class="stat-info">
-                <h3>Email Notifications</h3>
+                <h3>Email Deliveries</h3>
                 <div class="stat-number" id="totalEmails">0</div>
             </div>
         </article>
@@ -387,10 +392,10 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
     <!-- CREATE NOTIFICATION -->
     <section class="panel">
         <h3>Create Notification</h3>
-        <p class="desc">Compose an announcement or email notification for selected community members.</p>
+        <p class="desc">Compose an in-app announcement or email notification for selected community users.</p>
 
         <div class="notice">
-            Select the recipients manually. Selected members will receive the notification on their dashboard, and Email/Both will also open a pre-filled BCC bulk email in your email app.
+            Select community user recipients below. <strong>Announcement Only</strong> delivers to their User Dashboard; <strong>Email Notification</strong> sends via SMTP email; <strong>Announcement and Email</strong> delivers both automatically.
         </div>
 
         <form id="notificationForm" method="POST" action="notifications_email.php">
@@ -400,11 +405,11 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
             <div class="form-grid">
 
                 <div class="form-group">
-                    <label for="notificationType">Notification Type</label>
+                    <label for="notificationType">Notification Type *</label>
                     <select id="notificationType" name="notification_type" required>
                         <option value="">Select notification type</option>
-                        <option value="Assistance Request Decision">Assistance Request Decision</option>
-                        <option value="Volunteer Assignment">Volunteer Assignment</option>
+                        <option value="Assistance Request Update">Assistance Request Update</option>
+                        <option value="Activity Assignment">Activity Assignment</option>
                         <option value="Activity Reminder">Activity Reminder</option>
                         <option value="Schedule Change">Schedule Change</option>
                         <option value="General Announcement">General Announcement</option>
@@ -412,22 +417,22 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                 </div>
 
                 <div class="form-group">
-                    <label for="deliveryMethod">Delivery Method</label>
+                    <label for="deliveryMethod">Delivery Mode *</label>
                     <select id="deliveryMethod" name="delivery_method" required>
-                        <option value="Announcement">Announcement Only</option>
-                        <option value="Email">Email Notification</option>
-                        <option value="Both">Announcement and Email</option>
+                        <option value="Announcement">Announcement Only (In-App)</option>
+                        <option value="Email">Email Notification Only</option>
+                        <option value="Both">Announcement and Email (Both)</option>
                     </select>
                 </div>
 
                 <!-- RECIPIENT SELECTION -->
                 <div class="form-group full">
-                    <label>Select Recipients</label>
+                    <label>Select Community User Recipients *</label>
 
                     <div class="recipient-box">
 
                         <div class="recipient-header">
-                            <strong>Available Residents and Volunteers</strong>
+                            <strong>Registered Community Users</strong>
                             <span class="recipient-count" id="selectedCount">0 selected</span>
                         </div>
 
@@ -435,17 +440,9 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                             <input
                                 type="search"
                                 id="recipientSearch"
-                                placeholder="Search name or email..."
+                                placeholder="Search user name, ID, or email..."
                                 oninput="renderRecipients()"
                             >
-
-                            <select id="recipientRole" onchange="renderRecipients()">
-                                <option value="">All Account Types</option>
-                                <option value="Resident">Residents</option>
-                                <option value="Volunteer">Volunteers</option>
-                                <option value="Both">Both (Resident &amp; Volunteer)</option>
-                                <option value="Admin">Administrators</option>
-                            </select>
 
                             <select id="recipientStatus" onchange="renderRecipients()">
                                 <option value="Active">Active Users Only</option>
@@ -458,7 +455,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                         <div class="recipient-list" id="recipientList"></div>
 
                         <div class="recipient-footer">
-                            <span id="recipientSummary">0 recipients selected</span>
+                            <span id="recipientSummary">0 user(s) selected</span>
                             <span>
                                 <button type="button" class="action" onclick="selectAllVisible()" style="margin-right:6px;">Select All Visible</button>
                                 <button type="button" class="action" onclick="clearRecipients()">Clear</button>
@@ -468,24 +465,26 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                     </div>
 
                     <span class="helper">
-                        Recipient accounts are loaded directly from your registered database users.
+                        Only unified community user accounts are listed here. Updates to Assistance Requests and Community Activities also notify affected users automatically.
                     </span>
                 </div>
 
                 <div class="form-group full">
-                    <label for="notificationSubject">Subject / Announcement Title</label>
+                    <label for="notificationSubject">Subject / Announcement Title *</label>
                     <input
                         type="text"
                         id="notificationSubject"
                         name="subject"
                         placeholder="Enter notification subject"
+                        pattern=".*\S+.*"
+                        title="Subject cannot be blank spaces only."
                         required
                         maxlength="150"
                     >
                 </div>
 
                 <div class="form-group full">
-                    <label for="notificationMessage">Message</label>
+                    <label for="notificationMessage">Message *</label>
                     <textarea
                         id="notificationMessage"
                         name="message"
@@ -510,7 +509,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
         <div class="panel-top">
             <div>
                 <h3>Notification History</h3>
-                <p class="desc">View and manage previously sent announcements and email notifications.</p>
+                <p class="desc">Audit log of sent in-app announcements and email notifications. Deletion is disabled to preserve system records.</p>
             </div>
         </div>
 
@@ -520,24 +519,24 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                 <input
                     type="search"
                     id="searchInput"
-                    placeholder="Search notification, recipient, or subject..."
+                    placeholder="Search notification ID, recipient, or subject..."
                     oninput="renderNotifications()"
                 >
             </div>
 
             <select id="typeFilter" onchange="renderNotifications()">
                 <option value="">All Notification Types</option>
-                <option value="Assistance Request Decision">Assistance Request Decision</option>
-                <option value="Volunteer Assignment">Volunteer Assignment</option>
+                <option value="Assistance Request Update">Assistance Request Update</option>
+                <option value="Activity Assignment">Activity Assignment</option>
                 <option value="Activity Reminder">Activity Reminder</option>
                 <option value="Schedule Change">Schedule Change</option>
                 <option value="General Announcement">General Announcement</option>
             </select>
 
             <select id="methodFilter" onchange="renderNotifications()">
-                <option value="">All Delivery Methods</option>
-                <option value="Announcement">Announcement</option>
-                <option value="Email">Email</option>
+                <option value="">All Delivery Modes</option>
+                <option value="Announcement">Announcement Only</option>
+                <option value="Email">Email Only</option>
                 <option value="Both">Announcement and Email</option>
             </select>
         </div>
@@ -550,7 +549,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
                         <th>Recipients</th>
                         <th>Subject</th>
                         <th>Notification Type</th>
-                        <th>Delivery Method</th>
+                        <th>Delivery Mode</th>
                         <th>Date Created</th>
                         <th>Actions</th>
                     </tr>
@@ -574,11 +573,11 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
 </div>
 
 <!-- VIEW NOTIFICATION MODAL -->
-<div class="modal-backdrop" id="detailsModal" role="dialog" aria-modal="true">
+<div class="modal-backdrop" id="detailsModal" role="dialog" aria-modal="true" aria-labelledby="detailModalTitle">
     <div class="modal">
 
         <div class="modal-header">
-            <h3>Notification Details</h3>
+            <h3 id="detailModalTitle">Notification Details</h3>
             <button class="close" type="button" onclick="closeModal()" aria-label="Close">&times;</button>
         </div>
 
@@ -603,7 +602,7 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
         </div>
 
         <div class="detail">
-            <span class="detail-label">Delivery Method</span>
+            <span class="detail-label">Delivery Mode</span>
             <div class="detail-value" id="detailMethod"></div>
         </div>
 
@@ -618,26 +617,16 @@ $openEmailBatch = trim($_GET['email_batch'] ?? '');
         </div>
 
         <div class="modal-actions">
-            <button class="btn btn-light" type="button" id="modalEmailBtn" onclick="openBatchEmail()" style="display:none;">✉ Open in Email App</button>
             <button class="btn" type="button" onclick="closeModal()">Close</button>
         </div>
     </div>
 </div>
 
-<!-- HIDDEN DELETE FORM -->
-<form id="deleteNotifForm" method="POST" action="notifications_email.php" style="display:none;">
-    <input type="hidden" name="form_action" value="delete_notification">
-    <input type="hidden" name="del_title" id="delTitleInput">
-    <input type="hidden" name="del_message" id="delMessageInput">
-    <input type="hidden" name="del_created_at" id="delCreatedAtInput">
-</form>
-
 <script>
 window.SERVER_USERS = <?php echo json_encode($recipientsList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 window.SERVER_NOTIFICATIONS = <?php echo json_encode($notificationHistory, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
-window.OPEN_EMAIL_BATCH = <?php echo json_encode($openEmailBatch, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 </script>
-<script src="notifications_email.js"></script>
+<script src="notifications_email.js?v=2"></script>
 
 </body>
 </html>

@@ -10,9 +10,19 @@ function updateSummary() {
     const unread = notifications.filter(notification => !notification.read).length;
     const read = total - unread;
 
-    document.getElementById("totalCount").textContent = total;
-    document.getElementById("unreadCount").textContent = unread;
-    document.getElementById("readCount").textContent = read;
+    const totalEl = document.getElementById("totalCount");
+    const unreadEl = document.getElementById("unreadCount");
+    const readEl = document.getElementById("readCount");
+    const markAllBtn = document.querySelector(".mark-all-btn");
+
+    if (totalEl) totalEl.textContent = total;
+    if (unreadEl) unreadEl.textContent = unread;
+    if (readEl) readEl.textContent = read;
+    if (markAllBtn) {
+        markAllBtn.disabled = unread === 0;
+        markAllBtn.style.opacity = unread === 0 ? "0.55" : "1";
+        markAllBtn.style.cursor = unread === 0 ? "not-allowed" : "pointer";
+    }
 }
 
 /* Prevent HTML injection */
@@ -31,6 +41,8 @@ function displayNotifications() {
     updateSummary();
 
     const container = document.getElementById("notificationList");
+    if (!container) return;
+
     let filtered = notifications;
 
     if (currentFilter === "unread") {
@@ -56,20 +68,30 @@ function displayNotifications() {
     }
 
     container.innerHTML = filtered.map(notification => {
+        const nid = Number(notification.id);
         const status = notification.read
             ? `<span class="read-label">READ</span>`
             : `<span class="unread-label">UNREAD</span>`;
 
-        const action = notification.read
+        const markReadBtn = notification.read
             ? ""
             : `
                 <button
                     class="action-btn"
                     type="button"
-                    onclick="markAsRead(${Number(notification.id)})">
+                    onclick="markAsRead(${nid})">
                     Mark as Read
                 </button>
             `;
+
+        const deleteBtn = `
+            <button
+                class="action-btn delete-btn"
+                type="button"
+                onclick="deleteNotification(${nid})">
+                Delete
+            </button>
+        `;
 
         return `
             <article class="notification-item ${notification.read ? "" : "unread"}">
@@ -96,7 +118,8 @@ function displayNotifications() {
                     </span>
 
                     <div class="notification-actions">
-                        ${action}
+                        ${markReadBtn}
+                        ${deleteBtn}
                     </div>
 
                 </div>
@@ -109,18 +132,32 @@ function displayNotifications() {
 /* Mark one notification as read in MySQL */
 function markAsRead(id) {
     if (!id) return;
-    document.getElementById("markReadIdInput").value = id;
-    document.getElementById("markReadForm").submit();
+    const input = document.getElementById("markReadIdInput");
+    const form = document.getElementById("markReadForm");
+    if (input && form) {
+        input.value = id;
+        form.submit();
+    }
+}
+
+/* Delete one notification in MySQL */
+function deleteNotification(id) {
+    if (!id) return;
+    if (!confirm("Delete this notification?")) return;
+    const input = document.getElementById("deleteNotifIdInput");
+    const form = document.getElementById("deleteNotifForm");
+    if (input && form) {
+        input.value = id;
+        form.submit();
+    }
 }
 
 /* Mark all notifications as read in MySQL */
 function markAllAsRead() {
     const hasUnread = notifications.some(n => !n.read);
-    if (!hasUnread) {
-        alert("All notifications are already marked as read.");
-        return;
-    }
-    document.getElementById("markAllReadForm").submit();
+    if (!hasUnread) return;
+    const form = document.getElementById("markAllReadForm");
+    if (form) form.submit();
 }
 
 /* Filter notifications */
@@ -131,7 +168,7 @@ function setFilter(filter, button) {
         btn.classList.remove("active");
     });
 
-    button.classList.add("active");
+    if (button) button.classList.add("active");
     displayNotifications();
 }
 

@@ -4,12 +4,13 @@ date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -34,11 +35,31 @@ function recordAttendanceRecordsLog($conn, $adminId, $action, $details) {
     }
 }
 
-// 2. HANDLE DELETE ATTENDANCE RECORD
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'delete_attendance') {
-    $deleteId = (int)($_POST['attendance_id'] ?? 0);
+// 2. ENSURE attendance_records.status SUPPORTS 'Excused'
+try {
+    $colStatus = $conn->query("SHOW COLUMNS FROM attendance_records LIKE 'status'");
+    if ($colStatus && $rowCol = $colStatus->fetch_assoc()) {
+        if (strpos($rowCol['Type'], "'Excused'") === false) {
+            $conn->query("ALTER TABLE attendance_records MODIFY COLUMN status ENUM('Present', 'Late', 'Absent', 'Excused') NOT NULL DEFAULT 'Present'");
+        }
+    }
+} catch (Throwable $e) {
+    // Continue safely if schema is already compatible
+}
 
-    if ($deleteId > 0) {
+// 3. HANDLE SAFE ATTENDANCE STATUS CORRECTION (NO PERMANENT DELETE)
+if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'update_attendance') {
+    $attendanceId = (int)($_POST['attendance_id'] ?? 0);
+    $newStatus    = trim($_POST['status'] ?? 'Present');
+
+    if (!in_array($newStatus, ['Present', 'Late', 'Excused'], true)) {
+        $newStatus = 'Present';
+    }
+
+    if ($attendanceId <= 0) {
+        $flashMessage = 'Invalid attendance record selected.';
+        $flashType = 'error';
+    } else {
         try {
             $infoSql = "SELECT att.id, u.first_name, u.last_name, a.title AS activity_title
                         FROM attendance_records att
@@ -46,16 +67,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                         LEFT JOIN activities a ON att.activity_id = a.id
                         WHERE att.id = ? LIMIT 1";
             $infoStmt = $conn->prepare($infoSql);
-            $volLabel = "Record #{$deleteId}";
+            $userLabel = "Record #{$attendanceId}";
             $actLabel = "Activity";
 
             if ($infoStmt) {
-                $infoStmt->bind_param("i", $deleteId);
+                $infoStmt->bind_param("i", $attendanceId);
                 $infoStmt->execute();
                 if ($infoRow = $infoStmt->get_result()->fetch_assoc()) {
                     $fullName = trim(($infoRow['first_name'] ?? '') . ' ' . ($infoRow['last_name'] ?? ''));
                     if ($fullName !== '') {
-                        $volLabel = $fullName;
+                        $userLabel = $fullName;
                     }
                     if (!empty($infoRow['activity_title'])) {
                         $actLabel = $infoRow['activity_title'];
@@ -64,33 +85,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                 $infoStmt->close();
             }
 
-            $delStmt = $conn->prepare("DELETE FROM attendance_records WHERE id = ?");
-            $delStmt->bind_param("i", $deleteId);
-            if ($delStmt->execute()) {
-                $delStmt->close();
+            $updStmt = $conn->prepare("UPDATE attendance_records SET status = ? WHERE id = ?");
+            $updStmt->bind_param("si", $newStatus, $attendanceId);
+            if ($updStmt->execute()) {
+                $updStmt->close();
                 recordAttendanceRecordsLog(
                     $conn,
                     $currentAdminId,
-                    'Deleted attendance record',
-                    "Deleted attendance record for {$volLabel} in \"{$actLabel}\""
+                    'Updated attendance status',
+                    "Updated attendance status for {$userLabel} in \"{$actLabel}\" to {$newStatus}"
                 );
-                header("Location: attendance_records.php?msg=deleted");
+                header("Location: attendance_records.php?msg=updated");
                 exit;
             }
-            $delStmt->close();
+            $updStmt->close();
         } catch (Throwable $e) {
-            $flashMessage = 'Unable to delete attendance record right now.';
+            $flashMessage = 'Unable to update attendance record right now.';
             $flashType = 'error';
         }
     }
 }
 
-if (isset($_GET['msg']) && $_GET['msg'] === 'deleted') {
-    $flashMessage = 'Attendance record has been permanently deleted from the database.';
+if (isset($_GET['msg']) && $_GET['msg'] === 'updated') {
+    $flashMessage = 'Attendance status has been updated.';
     $flashType = 'success';
 }
 
-// 3. FETCH ACTIVITIES FOR FILTER DROPDOWN
+// 4. FETCH ACTIVITIES FOR FILTER DROPDOWN
 $activitiesList = [];
 try {
     $actRes = $conn->query("SELECT id, title FROM activities ORDER BY activity_date DESC, title ASC");
@@ -106,7 +127,7 @@ try {
     $activitiesList = [];
 }
 
-// 4. FETCH LIVE ATTENDANCE RECORDS FROM MYSQL
+// 5. FETCH LIVE ATTENDANCE RECORDS FROM MYSQL
 $attendanceRecords = [];
 try {
     $sql = "SELECT att.id, att.activity_id, att.user_id, att.time_in, att.scan_method, att.status,
@@ -124,13 +145,13 @@ try {
             $actId = (int)$row['activity_id'];
             $usrId = (int)$row['user_id'];
 
-            $volName = trim(implode(' ', array_filter([
+            $userName = trim(implode(' ', array_filter([
                 $row['first_name'] ?? '',
                 $row['middle_name'] ?? '',
                 $row['last_name'] ?? ''
             ])));
-            if ($volName === '') {
-                $volName = 'Volunteer #' . $usrId;
+            if ($userName === '') {
+                $userName = 'User #' . $usrId;
             }
 
             $checkIn = $row['time_in'] ?? '';
@@ -143,7 +164,8 @@ try {
                 'activityDisplayId' => 'BH-CA' . str_pad((string)$actId, 3, '0', STR_PAD_LEFT),
                 'activityTitle'     => $row['activity_title'] ?? ('Activity #' . $actId),
                 'userId'            => $usrId,
-                'volunteer'         => $volName,
+                'userDisplayId'     => 'BH-U' . str_pad((string)$usrId, 3, '0', STR_PAD_LEFT),
+                'volunteer'         => $userName,
                 'date'              => $ts ? date('Y-m-d', $ts) : '',
                 'dateLabel'         => $ts ? date('M d, Y', $ts) : '—',
                 'timeLabel'         => $ts ? date('h:i:s A', $ts) : '—',
@@ -163,7 +185,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Attendance Records | Bayanihan Hub</title>
-<link rel="stylesheet" href="attendance_records.css">
+<link rel="stylesheet" href="attendance_records.css?v=2">
 </head>
 
 <body>
@@ -206,11 +228,11 @@ try {
 <main class="content">
     <div class="heading">
         <h2>Attendance Records</h2>
-        <p>View and monitor volunteer attendance, including check-in dates and times.</p>
+        <p>View and monitor community user attendance, including check-in dates, times, and verification methods.</p>
     </div>
 
     <?php if ($flashMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
+        <div role="alert" style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
             ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
             : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
             <?php echo htmlspecialchars($flashMessage); ?>
@@ -228,7 +250,7 @@ try {
         </article>
         <article class="stat-card">
             <div class="stat-icon">♙</div>
-            <div class="stat-info"><h3>Present Volunteers</h3><div class="stat-number" id="presentVolunteers">0</div></div>
+            <div class="stat-info"><h3>Present Users</h3><div class="stat-number" id="presentVolunteers">0</div></div>
         </article>
         <article class="stat-card">
             <div class="stat-icon">▣</div>
@@ -239,25 +261,32 @@ try {
     <section class="panel">
         <div class="panel-top">
             <div>
-                <h3>Volunteer Attendance Records</h3>
-                <p class="desc">Search, filter, and view recorded volunteer check-ins from the database.</p>
+                <h3>Community User Attendance Records</h3>
+                <p class="desc">Search, filter, and review recorded user check-ins from the database.</p>
             </div>
             <a href="qr_attendance.php" class="btn">＋ QR Code Attendance</a>
         </div>
 
         <div class="notice">
-            Attendance records are synced live with the MySQL database. Duplicate check-ins for the same volunteer and activity are automatically blocked.
+            Attendance records are synced live with the MySQL database. Permanent deletion is disabled to preserve audit integrity.
         </div>
 
         <div class="toolbar">
             <div class="search">
                 <span>⌕</span>
-                <input type="search" id="searchInput" placeholder="Search attendance ID, volunteer, or activity..." oninput="renderRecords()">
+                <input type="search" id="searchInput" placeholder="Search attendance ID, user, or activity..." oninput="renderRecords()">
             </div>
             <select id="activityFilter" onchange="renderRecords()">
                 <option value="">All Activities</option>
             </select>
-            <input type="date" id="dateFilter" aria-label="Filter by date" onchange="renderRecords()">
+            <input
+                type="date"
+                id="dateFilter"
+                min="2020-01-01"
+                max="<?php echo date('Y-m-d', strtotime('+5 years')); ?>"
+                aria-label="Filter by date"
+                onchange="renderRecords()"
+            >
         </div>
 
         <div class="table-scroll">
@@ -265,7 +294,7 @@ try {
                 <thead>
                     <tr>
                         <th>Attendance ID</th>
-                        <th>Volunteer</th>
+                        <th>Community User</th>
                         <th>Community Activity</th>
                         <th>Check-In Date</th>
                         <th>Check-In Time</th>
@@ -288,11 +317,11 @@ try {
 </footer>
 </div>
 
-<!-- VIEW DETAILS MODAL -->
+<!-- VIEW & EDIT ATTENDANCE MODAL -->
 <div class="modal-backdrop" id="detailsModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal">
         <div class="modal-header">
-            <h3 id="modalTitle">Attendance Details</h3>
+            <h3 id="modalTitle">View &amp; Edit Attendance Record</h3>
             <button class="close" type="button" onclick="closeModal()" aria-label="Close">&times;</button>
         </div>
         <div class="detail-grid">
@@ -301,11 +330,11 @@ try {
                 <div class="detail-value" id="detailId"></div>
             </div>
             <div class="detail">
-                <span class="detail-label">Status</span>
+                <span class="detail-label">Current Status</span>
                 <div class="detail-value" id="detailStatus"></div>
             </div>
             <div class="detail full">
-                <span class="detail-label">Volunteer Name</span>
+                <span class="detail-label">Community User</span>
                 <div class="detail-value" id="detailVolunteer"></div>
             </div>
             <div class="detail full">
@@ -325,22 +354,30 @@ try {
                 <div class="detail-value" id="detailMethod"></div>
             </div>
         </div>
-        <div class="modal-actions">
-            <button class="btn" type="button" onclick="closeModal()">Close</button>
-        </div>
+
+        <form method="POST" action="attendance_records.php" style="margin-top:14px;">
+            <input type="hidden" name="form_action" value="update_attendance">
+            <input type="hidden" name="attendance_id" id="editAttendanceId" value="">
+            <div class="form-group">
+                <label for="editAttendanceStatus">Update Attendance Status</label>
+                <select id="editAttendanceStatus" name="status">
+                    <option value="Present">Present</option>
+                    <option value="Late">Late</option>
+                    <option value="Excused">Excused</option>
+                </select>
+            </div>
+            <div class="modal-actions">
+                <button class="btn btn-light" type="button" onclick="closeModal()">Close</button>
+                <button class="btn" type="submit">Save Status</button>
+            </div>
+        </form>
     </div>
 </div>
-
-<!-- HIDDEN DELETE FORM -->
-<form id="deleteAttendanceForm" method="POST" action="attendance_records.php" style="display:none;">
-    <input type="hidden" name="form_action" value="delete_attendance">
-    <input type="hidden" name="attendance_id" id="deleteAttendanceId" value="">
-</form>
 
 <script>
     window.SERVER_ATTENDANCE_ACTIVITIES = <?php echo json_encode($activitiesList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
     window.SERVER_ATTENDANCE_RECORDS = <?php echo json_encode($attendanceRecords, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 </script>
-<script src="attendance_records.js"></script>
+<script src="attendance_records.js?v=2"></script>
 </body>
 </html>

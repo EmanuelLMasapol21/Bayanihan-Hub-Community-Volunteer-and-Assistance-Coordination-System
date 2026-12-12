@@ -5,6 +5,7 @@
     --text: #123b68;
     --muted: #607b9d;
     --border: #d9eaf4;
+    --danger: #dc3b3b;
 }
 
 * {
@@ -35,8 +36,8 @@ body {
     gap: 12px;
     padding: 8px 25px;
     color: white;
-    background: linear-gradient(110deg, #07539b, #084783);
-    border-bottom: 2px solid #168b50;
+    background: linear-gradient(110deg, var(--blue), #084783);
+    border-bottom: 2px solid var(--green);
 }
 
 .logo {
@@ -82,7 +83,7 @@ body {
 .register-heading {
     padding: 28px 35px;
     color: white;
-    background: linear-gradient(110deg, #07539b, #087c91 65%, #079b68);
+    background: linear-gradient(110deg, var(--blue), #087c91 65%, #079b68);
 }
 
 .register-heading .eyebrow {
@@ -114,7 +115,7 @@ body {
     margin: 5px 0 20px;
     padding-bottom: 10px;
     border-bottom: 1px solid #e5eff5;
-    color: #07539b;
+    color: var(--blue);
     font-size: 15px;
     font-weight: bold;
 }
@@ -143,7 +144,7 @@ label {
 }
 
 .required {
-    color: #dc3b3b;
+    color: var(--danger);
 }
 
 input,
@@ -156,7 +157,7 @@ textarea {
     border-radius: 8px;
     outline: none;
     background: #fbfdff;
-    color: #123b68;
+    color: var(--text);
     font-family: Arial, Helvetica, sans-serif;
     font-size: 13px;
     transition: border-color .2s, box-shadow .2s;
@@ -166,7 +167,7 @@ input:focus,
 select:focus,
 textarea:focus {
     border-color: #0872bd;
-    box-shadow: 0 0 0 3px rgba(8,114,189,.12);
+    box-shadow: 0 0 0 3px rgba(8, 114, 189, .12);
 }
 
 textarea {
@@ -178,7 +179,7 @@ textarea {
     position: relative;
 }
 
- .password-input {
+.password-input {
     padding-right: 45px;
 }
 
@@ -195,7 +196,7 @@ textarea {
     border: 0;
     border-radius: 50%;
     background: transparent;
-    color: #07539b;
+    color: var(--blue);
     font-size: 15px;
     cursor: pointer;
 }
@@ -204,51 +205,59 @@ textarea {
     color: #079b68;
 }
 
-/* ACCOUNT TYPE */
+/* PASSWORD RULES & LIVE FEEDBACK */
 
-.account-options {
-    display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 12px;
+.password-hint {
+    display: block;
+    margin-top: 7px;
+    color: var(--muted);
+    font-size: 11px;
+    line-height: 1.5;
 }
 
-.account-option {
-    display: flex;
-    align-items: flex-start;
-    gap: 9px;
-    padding: 13px 11px;
-    border: 1px solid #d9eaf4;
-    border-radius: 8px;
+.password-rules {
+    list-style: none;
+    margin-top: 8px;
+    padding: 9px 11px;
+    border: 1px solid var(--border);
+    border-radius: 7px;
     background: #f8fcff;
-    cursor: pointer;
-    transition: .2s;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 5px 10px;
 }
 
-.account-option:hover {
-    border-color: #168b50;
-    background: #f0fff7;
+.password-rules li {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    color: var(--muted);
+    font-size: 11px;
+    transition: color .2s;
 }
 
-.account-option input {
-    width: 15px;
-    min-height: 15px;
-    margin-top: 2px;
-    accent-color: #168b50;
-}
-
-.account-option span {
-    color: #174875;
-    font-size: 12px;
+.password-rules li.valid {
+    color: var(--green);
     font-weight: bold;
 }
 
-.account-option small {
+.password-rules li.invalid {
+    color: var(--danger);
+}
+
+.match-status {
     display: block;
-    margin-top: 4px;
-    color: #7890a8;
-    font-size: 10px;
-    font-weight: normal;
-    line-height: 1.4;
+    margin-top: 7px;
+    font-size: 11px;
+    font-weight: bold;
+}
+
+.match-status.valid {
+    color: var(--green);
+}
+
+.match-status.invalid {
+    color: var(--danger);
 }
 
 /* CHECKBOX */
@@ -258,7 +267,7 @@ textarea {
     align-items: flex-start;
     gap: 9px;
     margin: 5px 0 22px;
-    color: #607b9d;
+    color: var(--muted);
     font-size: 12px;
     line-height: 1.6;
 }
@@ -267,11 +276,11 @@ textarea {
     width: 15px;
     min-height: 15px;
     margin-top: 2px;
-    accent-color: #168b50;
+    accent-color: var(--green);
 }
 
 .terms a {
-    color: #07539b;
+    color: var(--blue);
     font-weight: bold;
     text-decoration: none;
 }
@@ -284,7 +293,7 @@ textarea {
     border: none;
     border-radius: 8px;
     color: white;
-    background: linear-gradient(110deg, #07539b, #079b68);
+    background: linear-gradient(110deg, var(--blue), #079b68);
     font-size: 14px;
     font-weight: bold;
     cursor: pointer;
@@ -331,13 +340,13 @@ textarea {
 
 .login-link {
     margin-top: 20px;
-    color: #607b9d;
+    color: var(--muted);
     font-size: 12px;
     text-align: center;
 }
 
 .login-link a {
-    color: #07539b;
+    color: var(--blue);
     font-weight: bold;
     text-decoration: none;
 }
@@ -351,8 +360,8 @@ textarea {
 .footer {
     padding: 15px 20px;
     color: #e7f3ff;
-    background: linear-gradient(110deg, #07539b, #084783);
-    border-top: 2px solid #168b50;
+    background: linear-gradient(110deg, var(--blue), #084783);
+    border-top: 2px solid var(--green);
     text-align: center;
     font-size: 11px;
     line-height: 1.6;
@@ -411,7 +420,7 @@ textarea {
         grid-column: auto;
     }
 
-    .account-options {
+    .password-rules {
         grid-template-columns: 1fr;
     }
 
@@ -463,8 +472,8 @@ textarea {
     }
 }
 
-
 /* PRIVACY POLICY MODAL */
+
 .privacy-modal {
     display: none;
     position: fixed;
@@ -476,7 +485,9 @@ textarea {
     background: rgba(5, 35, 65, .62);
 }
 
-.privacy-modal.show { display: flex; }
+.privacy-modal.show {
+    display: flex;
+}
 
 .privacy-modal-content {
     position: relative;
@@ -500,39 +511,67 @@ textarea {
     border-bottom: 2px solid #e5eff5;
 }
 
-.privacy-modal-header h2 { color: #07539b; font-size: 22px; }
+.privacy-modal-header h2 {
+    color: var(--blue);
+    font-size: 22px;
+}
+
 .privacy-close {
     width: 34px;
     height: 34px;
     flex: 0 0 34px;
     border: 0;
     border-radius: 50%;
-    color: #07539b;
+    color: var(--blue);
     background: #edf6fc;
     font-size: 22px;
     cursor: pointer;
 }
-.privacy-modal-content h3 { margin: 18px 0 7px; color: #07539b; font-size: 14px; }
-.privacy-modal-content p, .privacy-modal-content li {
+
+.privacy-modal-content h3 {
+    margin: 18px 0 7px;
+    color: var(--blue);
+    font-size: 14px;
+}
+
+.privacy-modal-content p,
+.privacy-modal-content li {
     color: #526d87;
     font-size: 13px;
     line-height: 1.7;
 }
-.privacy-modal-content ul { padding-left: 22px; }
-.privacy-modal-footer { margin-top: 22px; text-align: right; }
+
+.privacy-modal-content ul {
+    padding-left: 22px;
+}
+
+.privacy-modal-footer {
+    margin-top: 22px;
+    text-align: right;
+}
+
 .privacy-done {
     min-width: 110px;
     padding: 10px 18px;
     border: 0;
     border-radius: 7px;
     color: #fff;
-    background: linear-gradient(110deg, #07539b, #079b68);
+    background: linear-gradient(110deg, var(--blue), #079b68);
     font-weight: bold;
     cursor: pointer;
 }
 
 @media (max-width: 520px) {
-    .privacy-modal { padding: 12px; }
-    .privacy-modal-content { max-height: 90vh; padding: 21px 17px; }
-    .privacy-modal-header h2 { font-size: 18px; }
+    .privacy-modal {
+        padding: 12px;
+    }
+
+    .privacy-modal-content {
+        max-height: 90vh;
+        padding: 21px 17px;
+    }
+
+    .privacy-modal-header h2 {
+        font-size: 18px;
+    }
 }

@@ -3,8 +3,9 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === 'check_in') {
         header('Content-Type: application/json');
         echo json_encode(['success' => false, 'message' => 'Your session has expired. Please log in again.']);
@@ -14,10 +15,10 @@ if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === 'check_in') {
         header('Content-Type: application/json');
-        echo json_encode(['success' => false, 'message' => 'Administrators cannot check in as volunteers here.']);
+        echo json_encode(['success' => false, 'message' => 'Administrators cannot check in as participants here.']);
         exit;
     }
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
@@ -25,12 +26,11 @@ if ($_SESSION['user_role'] === 'admin') {
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
 // 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -45,10 +45,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
         $userStmt->close();
     }
@@ -56,7 +52,7 @@ try {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
 
 function recordAttendanceUserLog($conn, $userId, $action, $details) {
@@ -152,6 +148,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === '
             exit;
         }
 
+        if ($activityStatus === 'Completed') {
+            echo json_encode(['success' => false, 'message' => 'Check-in is closed because this activity has already been marked Completed.']);
+            exit;
+        }
+
         // Verify this activity is assigned to / joined by the logged-in user
         $assignStmt = $conn->prepare(
             "SELECT id FROM activity_participants
@@ -197,6 +198,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['ajax_action'] ?? '') === '
         if ($insStmt->execute()) {
             $newAttId = (int)$conn->insert_id;
             $insStmt->close();
+
+            // Mark participant record as Completed so My Assignments & My Participation stay synced
+            $partUpd = $conn->prepare(
+                "UPDATE activity_participants
+                 SET status = 'Completed'
+                 WHERE activity_id = ? AND user_id = ? AND status != 'Cancelled'"
+            );
+            if ($partUpd) {
+                $partUpd->bind_param("ii", $activityId, $userId);
+                $partUpd->execute();
+                $partUpd->close();
+            }
 
             recordAttendanceUserLog(
                 $conn,
@@ -318,7 +331,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>QR Code Attendance | Bayanihan Hub</title>
-<link rel="stylesheet" href="qr_attend.css">
+<link rel="stylesheet" href="qr_attend.css?v=2">
 </head>
 <body>
 <div class="page">
@@ -450,7 +463,7 @@ try {
                                 <?php echo htmlspecialchars($act['location']); ?>
                             </p>
                             <span class="activity-code" title="Click to copy code into manual check-in" style="cursor:pointer;"
-                                  onclick="fillManualCode('<?php echo htmlspecialchars($act['code'], ENT_QUOTES); ?>')">
+                                  onclick="if(typeof fillManualCode==='function'){fillManualCode('<?php echo htmlspecialchars($act['code'], ENT_QUOTES); ?>');}else{const i=document.getElementById('manualCode');if(i){i.value='<?php echo htmlspecialchars($act['code'], ENT_QUOTES); ?>';i.focus();}}">
                                 <?php echo htmlspecialchars($act['code']); ?>
                             </span>
                             <?php if ($act['checkedIn']): ?>
@@ -470,7 +483,19 @@ try {
             Your recorded check-ins saved in the database appear below.
         </p>
         <div class="history-list" id="historyList">
-            <p class="history-empty">No attendance records yet.</p>
+            <?php if (empty($historyRecords)): ?>
+                <p class="history-empty">No attendance records yet.</p>
+            <?php else: ?>
+                <?php foreach ($historyRecords as $rec): ?>
+                    <div class="history-item">
+                        <div>
+                            <strong><?php echo htmlspecialchars($rec['activity']); ?></strong>
+                            <small><?php echo htmlspecialchars($rec['date']); ?> · <?php echo htmlspecialchars($rec['time']); ?> (<?php echo htmlspecialchars($rec['method']); ?>)</small>
+                        </div>
+                        <span class="activity-code"><?php echo htmlspecialchars($rec['code']); ?></span>
+                    </div>
+                <?php endforeach; ?>
+            <?php endif; ?>
         </div>
     </section>
 

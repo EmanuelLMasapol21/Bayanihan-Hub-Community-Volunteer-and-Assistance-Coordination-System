@@ -1,14 +1,16 @@
 <?php
 session_start();
+date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -17,32 +19,7 @@ $adminId = (int)$_SESSION['user_id'];
 $adminName = $_SESSION['user_name'] ?? 'Administrator';
 $adminInitial = strtoupper(substr(trim($adminName), 0, 1)) ?: 'A';
 
-$statusMessage = '';
-$statusType = '';
-
-// 2. HANDLE CLEAR LOGS REQUEST
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['clear_logs'])) {
-    try {
-        $delStmt = $conn->prepare("DELETE FROM activity_logs WHERE user_id = ?");
-        if ($delStmt) {
-            $delStmt->bind_param("i", $adminId);
-            $delStmt->execute();
-            $delStmt->close();
-        }
-        header("Location: admin_logs.php?cleared=1");
-        exit;
-    } catch (Throwable $e) {
-        $statusMessage = 'Unable to clear logs right now. Make sure the activity_logs table exists in your database.';
-        $statusType = 'error';
-    }
-}
-
-if (isset($_GET['cleared']) && $_GET['cleared'] === '1') {
-    $statusMessage = 'Your activity logs have been permanently cleared.';
-    $statusType = 'success';
-}
-
-// 3. HELPER TO CATEGORIZE MODULE FROM ACTION/DETAILS
+// 2. HELPER TO CATEGORIZE MODULE FROM ACTION/DETAILS
 function detectLogModule($action, $details) {
     $text = strtolower($action . ' ' . $details);
     if (strpos($text, 'profile') !== false || strpos($text, 'password') !== false) {
@@ -53,6 +30,9 @@ function detectLogModule($action, $details) {
     }
     if (strpos($text, 'request') !== false || strpos($text, 'assistance') !== false) {
         return 'Assistance Requests';
+    }
+    if (strpos($text, 'attendance record') !== false || strpos($text, 'updated attendance') !== false) {
+        return 'Attendance Records';
     }
     if (strpos($text, 'attendance') !== false || strpos($text, 'qr') !== false) {
         return 'QR Code Attendance';
@@ -72,27 +52,28 @@ function detectLogModule($action, $details) {
     return 'Dashboard';
 }
 
-// 4. FETCH ADMIN ACTIVITY LOGS FROM MYSQL
+// 3. FETCH ADMIN ACTIVITY LOGS FROM MYSQL (READ-ONLY AUDIT TRAIL)
 $logsData = [];
 try {
-    $stmt = $conn->prepare("SELECT id, action, details, created_at FROM activity_logs WHERE user_id = ? ORDER BY created_at DESC LIMIT 500");
+    $stmt = $conn->prepare("SELECT id, action, details, created_at FROM activity_logs WHERE user_id = ? ORDER BY created_at DESC, id DESC LIMIT 500");
     if ($stmt) {
         $stmt->bind_param("i", $adminId);
         $stmt->execute();
         $result = $stmt->get_result();
         while ($row = $result->fetch_assoc()) {
-            $actionText = trim($row['action'] ?? 'Activity performed');
-            $detailsText = trim($row['details'] ?? '');
+            $actionText = trim((string)($row['action'] ?? 'Activity performed'));
+            $detailsText = trim((string)($row['details'] ?? ''));
             $createdAt = $row['created_at'] ?? '';
+            $ts = $createdAt !== '' ? strtotime($createdAt) : false;
 
             $logsData[] = [
                 'id'          => (int)$row['id'],
                 'description' => $detailsText !== '' ? $detailsText : $actionText,
                 'module'      => detectLogModule($actionText, $detailsText),
                 'action'      => $actionText,
-                'date_iso'    => $createdAt ? date('Y-m-d', strtotime($createdAt)) : '',
-                'date_label'  => $createdAt ? date('M d, Y', strtotime($createdAt)) : '—',
-                'time_label'  => $createdAt ? date('h:i:s A', strtotime($createdAt)) : '—'
+                'date_iso'    => $ts ? date('Y-m-d', $ts) : '',
+                'date_label'  => $ts ? date('M d, Y', $ts) : '—',
+                'time_label'  => $ts ? date('h:i:s A', $ts) : '—'
             ];
         }
         $stmt->close();
@@ -151,22 +132,9 @@ try {
     <div class="page-heading">
         <div>
             <h2>My Activity Logs</h2>
-            <p>View your activity history, including actions performed, modules accessed, and updates made within the system.</p>
-        </div>
-        <div class="actions">
-            <form method="POST" action="admin_logs.php" onsubmit="return confirmClearLogs();" style="margin:0;">
-                <button class="btn btn-danger" type="submit" name="clear_logs" value="1">Clear Logs</button>
-            </form>
+            <p>Read-only audit history of actions performed, modules accessed, and updates made within the system.</p>
         </div>
     </div>
-
-    <?php if ($statusMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $statusType === 'success'
-            ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
-            : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
-            <?php echo htmlspecialchars($statusMessage); ?>
-        </div>
-    <?php endif; ?>
 
     <section class="log-stats" aria-label="Activity log statistics">
         <article class="stat-card"><div class="stat-icon">▤</div><div class="stat-info"><h3>Total Activities</h3><div class="stat-number" id="totalLogs">0</div></div></article>
@@ -176,7 +144,10 @@ try {
 
     <section class="panel">
         <div class="panel-top">
-            <div><h3>Activity History</h3><p class="panel-description">A database record of your actions and updates as the logged-in administrator.</p></div>
+            <div>
+                <h3>Activity History</h3>
+                <p class="panel-description">Permanent audit record of your actions and updates as the logged-in administrator.</p>
+            </div>
         </div>
         <div class="toolbar">
             <div class="search-wrap"><span class="search-icon">⌕</span><input type="search" id="searchInput" placeholder="Search activity, module, or description..." oninput="renderLogs()"></div>
@@ -187,6 +158,7 @@ try {
                 <option value="Assistance Requests">Assistance Requests</option>
                 <option value="Community Activities">Community Activities</option>
                 <option value="QR Code Attendance">QR Code Attendance</option>
+                <option value="Attendance Records">Attendance Records</option>
                 <option value="Notifications and Email">Notifications and Email</option>
                 <option value="Reports and Records">Reports and Records</option>
                 <option value="My Profile">My Profile</option>
@@ -227,9 +199,9 @@ function escapeHTML(value) {
 }
 
 function renderLogs() {
-    const query = document.getElementById("searchInput").value.trim().toLowerCase();
-    const module = document.getElementById("moduleFilter").value;
-    const date = document.getElementById("dateFilter").value;
+    const query = (document.getElementById("searchInput")?.value || "").trim().toLowerCase();
+    const module = document.getElementById("moduleFilter")?.value || "";
+    const date = document.getElementById("dateFilter")?.value || "";
 
     const filtered = SERVER_LOGS.filter(log => {
         const searchable = `${log.description || ""} ${log.module || ""} ${log.action || ""}`.toLowerCase();
@@ -238,28 +210,25 @@ function renderLogs() {
             && (!date || log.date_iso === date);
     });
 
-    document.getElementById("logsTableBody").innerHTML = filtered.map((log, index) => `
-        <tr>
-            <td>${index + 1}</td>
-            <td><span class="user-name">${escapeHTML(log.description)}</span></td>
-            <td><span class="module-pill">${escapeHTML(log.module)}</span></td>
-            <td><span class="activity-pill">${escapeHTML(log.action)}</span></td>
-            <td class="log-date">${escapeHTML(log.date_label)}</td>
-            <td class="log-date">${escapeHTML(log.time_label)}</td>
-        </tr>`).join("");
+    const tbody = document.getElementById("logsTableBody");
+    if (tbody) {
+        tbody.innerHTML = filtered.map((log, index) => `
+            <tr>
+                <td>${index + 1}</td>
+                <td><span class="user-name">${escapeHTML(log.description)}</span></td>
+                <td><span class="module-pill">${escapeHTML(log.module)}</span></td>
+                <td><span class="activity-pill">${escapeHTML(log.action)}</span></td>
+                <td class="log-date">${escapeHTML(log.date_label)}</td>
+                <td class="log-date">${escapeHTML(log.time_label)}</td>
+            </tr>`).join("");
+    }
 
-    document.getElementById("emptyState").hidden = filtered.length !== 0;
+    const emptyEl = document.getElementById("emptyState");
+    if (emptyEl) emptyEl.hidden = filtered.length !== 0;
+
     document.getElementById("totalLogs").textContent = SERVER_LOGS.length;
     document.getElementById("todayLogs").textContent = SERVER_LOGS.filter(log => log.date_iso === TODAY_ISO).length;
     document.getElementById("moduleCount").textContent = new Set(SERVER_LOGS.map(log => log.module).filter(Boolean)).size;
-}
-
-function confirmClearLogs() {
-    if (!SERVER_LOGS.length) {
-        alert("There are no activity logs to clear.");
-        return false;
-    }
-    return confirm("Are you sure you want to permanently delete all your activity logs from the database?");
 }
 
 renderLogs();

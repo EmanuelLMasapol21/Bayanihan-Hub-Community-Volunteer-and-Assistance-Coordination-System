@@ -3,13 +3,14 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
@@ -58,46 +59,59 @@ foreach ($extraColumns as $colName => $colDefinition) {
 
 // 3. HANDLE PROFILE SAVE SUBMISSION
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'save_profile') {
-    $firstName             = trim($_POST['first_name'] ?? '');
-    $lastName              = trim($_POST['last_name'] ?? '');
-    $middleName            = trim($_POST['middle_name'] ?? '');
-    $birthDateRaw          = trim($_POST['birth_date'] ?? '');
-    $gender                = trim($_POST['gender'] ?? '');
-    $accountTypeRaw        = trim($_POST['account_type'] ?? 'Resident');
-    $address               = trim($_POST['address'] ?? '');
-    $email                 = trim($_POST['email'] ?? '');
-    $phone                 = trim($_POST['phone'] ?? '');
-    $emergencyContact      = trim($_POST['emergency_contact'] ?? '');
-    $emergencyPhone        = trim($_POST['emergency_phone'] ?? '');
-    $emergencyRelationship = trim($_POST['emergency_relationship'] ?? '');
-    $skillsCsv             = trim($_POST['skills_csv'] ?? '');
-    $preferredTime         = trim($_POST['preferred_time'] ?? '');
-    $volunteerStatus       = trim($_POST['volunteer_status'] ?? 'Available');
+    $firstName             = trim((string)($_POST['first_name'] ?? ''));
+    $lastName              = trim((string)($_POST['last_name'] ?? ''));
+    $middleName            = trim((string)($_POST['middle_name'] ?? ''));
+    $birthDateRaw          = trim((string)($_POST['birth_date'] ?? ''));
+    $gender                = trim((string)($_POST['gender'] ?? ''));
+    $address               = trim((string)($_POST['address'] ?? ''));
+    $email                 = trim((string)($_POST['email'] ?? ''));
+    $phoneRaw              = trim((string)($_POST['phone'] ?? ''));
+    $emergencyContact      = trim((string)($_POST['emergency_contact'] ?? ''));
+    $emergencyPhoneRaw     = trim((string)($_POST['emergency_phone'] ?? ''));
+    $emergencyRelationship = trim((string)($_POST['emergency_relationship'] ?? ''));
+    $skillsCsvRaw          = trim((string)($_POST['skills_csv'] ?? ''));
+    $preferredTime         = trim((string)($_POST['preferred_time'] ?? ''));
+    $volunteerStatus       = trim((string)($_POST['volunteer_status'] ?? 'Available'));
+
+    // Normalize skills list cleanly (deduplicated)
+    $cleanSkills = [];
+    foreach (explode(',', $skillsCsvRaw) as $sk) {
+        $skTrim = trim($sk);
+        if ($skTrim !== '' && !in_array($skTrim, $cleanSkills, true)) {
+            $cleanSkills[] = $skTrim;
+        }
+    }
+    $skillsCsv = implode(', ', $cleanSkills);
 
     $availabilityArr = $_POST['availability'] ?? [];
     if (!is_array($availabilityArr)) {
         $availabilityArr = [];
     }
-    $allowedDays = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
     $cleanAvailability = array_values(array_intersect($allowedDays, array_map('trim', $availabilityArr)));
     $availabilityCsv = implode(', ', $cleanAvailability);
 
-    // Normalize account_type to match database ENUM/values ('Resident', 'Volunteer', 'Both')
-    if ($accountTypeRaw === 'Resident and Volunteer' || $accountTypeRaw === 'Both') {
-        $accountType = 'Both';
-    } elseif ($accountTypeRaw === 'Volunteer') {
-        $accountType = 'Volunteer';
-    } else {
-        $accountType = 'Resident';
-    }
-
+    // Unified Community User account type
+    $accountType = 'Both';
     $birthDate = $birthDateRaw !== '' ? $birthDateRaw : null;
+
+    $phoneClean = preg_replace('/[\s\-]/', '', $phoneRaw);
+    $emergencyPhoneClean = preg_replace('/[\s\-]/', '', $emergencyPhoneRaw);
 
     if ($firstName === '' || $lastName === '' || $email === '') {
         $flashMessage = 'First Name, Last Name, and Email Address are required.';
         $flashType = 'error';
     } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
         $flashMessage = 'Please enter a valid email address.';
+        $flashType = 'error';
+    } elseif ($birthDate !== null && (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $birthDate) || $birthDate > date('Y-m-d'))) {
+        $flashMessage = 'Please enter a valid Date of Birth that is not in the future.';
+        $flashType = 'error';
+    } elseif ($phoneClean !== '' && !preg_match('/^(09\d{9}|\+639\d{9})$/', $phoneClean)) {
+        $flashMessage = 'Please enter a valid Philippine mobile number (e.g., 09171234567).';
+        $flashType = 'error';
+    } elseif ($emergencyPhoneClean !== '' && !preg_match('/^(09\d{9}|\+639\d{9})$/', $emergencyPhoneClean)) {
+        $flashMessage = 'Please enter a valid Philippine emergency contact number (e.g., 09171234567).';
         $flashType = 'error';
     } else {
         try {
@@ -146,9 +160,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                     $accountType,
                     $address,
                     $email,
-                    $phone,
+                    $phoneClean,
                     $emergencyContact,
-                    $emergencyPhone,
+                    $emergencyPhoneClean,
                     $emergencyRelationship,
                     $skillsCsv,
                     $availabilityCsv,
@@ -168,7 +182,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                         $conn,
                         $userId,
                         'Updated profile information',
-                        "Updated personal, contact, and volunteer profile details ({$accountType})"
+                        "Updated personal, contact, skills, and availability details"
                     );
 
                     header("Location: my_profile.php?msg=saved");
@@ -198,7 +212,7 @@ $profile = [
     'last_name'              => '',
     'birth_date'             => '',
     'gender'                 => '',
-    'account_type'           => $_SESSION['account_type'] ?? 'Resident',
+    'account_type'           => 'Both',
     'address'                => '',
     'email'                  => '',
     'phone'                  => '',
@@ -236,13 +250,10 @@ $displayFullName = trim(implode(' ', array_filter([
     $profile['last_name']
 ])));
 if ($displayFullName === '') {
-    $displayFullName = $_SESSION['user_name'] ?? 'Registered User';
+    $displayFullName = $_SESSION['user_name'] ?? 'Community User';
 }
 
-$headerRoleLabel = ($profile['account_type'] === 'Both')
-    ? 'Resident and Volunteer'
-    : ($profile['account_type'] ?: 'Community Member');
-
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($profile['first_name'] !== '' ? $profile['first_name'] : $displayFullName), 0, 1)) ?: 'U';
 
 $skillsArray = array_values(array_filter(array_map('trim', explode(',', $profile['skills']))));
@@ -254,7 +265,7 @@ $serverProfilePayload = [
     'middleName'            => $profile['middle_name'],
     'birthDate'             => $profile['birth_date'],
     'gender'                => $profile['gender'],
-    'userRole'              => ($profile['account_type'] === 'Resident and Volunteer') ? 'Both' : $profile['account_type'],
+    'userRole'              => 'Both',
     'address'               => $profile['address'],
     'email'                 => $profile['email'],
     'phone'                 => $profile['phone'],
@@ -273,7 +284,7 @@ $serverProfilePayload = [
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>My Profile | Bayanihan Hub</title>
-    <link rel="stylesheet" href="my_profile.css">
+    <link rel="stylesheet" href="my_profile.css?v=2">
 </head>
 
 <body>
@@ -383,7 +394,7 @@ $serverProfilePayload = [
                     <h2>My Profile</h2>
                     <p>
                         Manage your personal information, contact details,
-                        volunteer skills, and availability.
+                        skills, and availability.
                     </p>
                 </div>
             </div>
@@ -439,6 +450,7 @@ $serverProfilePayload = [
                         <div class="form-group">
                             <label for="birthDate">Date of Birth</label>
                             <input type="date" id="birthDate" name="birth_date"
+                                   max="<?php echo date('Y-m-d'); ?>"
                                    value="<?php echo htmlspecialchars($profile['birth_date']); ?>">
                         </div>
 
@@ -453,14 +465,9 @@ $serverProfilePayload = [
                         </div>
 
                         <div class="form-group">
-                            <label for="userRole">Account Type</label>
-                            <select id="userRole" name="account_type">
-                                <option value="Resident" <?php echo $profile['account_type'] === 'Resident' ? 'selected' : ''; ?>>Resident</option>
-                                <option value="Volunteer" <?php echo $profile['account_type'] === 'Volunteer' ? 'selected' : ''; ?>>Volunteer</option>
-                                <option value="Both" <?php echo ($profile['account_type'] === 'Both' || $profile['account_type'] === 'Resident and Volunteer') ? 'selected' : ''; ?>>
-                                    Resident and Volunteer
-                                </option>
-                            </select>
+                            <label for="accountRoleDisplay">Account Role</label>
+                            <input type="text" id="accountRoleDisplay" value="Community User" readonly
+                                   style="background:#f4f9fd; color:#315f87; cursor:default;">
                         </div>
 
                         <div class="form-group full">
@@ -524,10 +531,10 @@ $serverProfilePayload = [
 
                 </section>
 
-                <!-- VOLUNTEER SKILLS -->
+                <!-- COMMUNITY SKILLS -->
                 <section class="panel" style="margin-top:16px;">
 
-                    <h3>Volunteer Skills</h3>
+                    <h3>Community &amp; Service Skills</h3>
 
                     <p class="panel-description">
                         Add skills that may help administrators assign you
@@ -536,7 +543,7 @@ $serverProfilePayload = [
 
                     <div class="skills-input">
                         <input type="text" id="skillInput"
-                               placeholder="Enter a volunteer skill">
+                               placeholder="Enter a skill (e.g., First Aid)">
                         <button type="button" class="add-skill-btn"
                                 onclick="addSkill()">
                             + Add Skill
@@ -544,7 +551,16 @@ $serverProfilePayload = [
                     </div>
 
                     <div class="skills-list" id="skillsList">
-                        <span class="empty-skills">No skills added yet.</span>
+                        <?php if (empty($skillsArray)): ?>
+                            <span class="empty-skills">No skills added yet.</span>
+                        <?php else: ?>
+                            <?php foreach ($skillsArray as $idx => $sk): ?>
+                                <span class="skill-chip">
+                                    <?php echo htmlspecialchars($sk); ?>
+                                    <button type="button" aria-label="Remove <?php echo htmlspecialchars($sk); ?>" onclick="removeSkill(<?php echo (int)$idx; ?>)">&times;</button>
+                                </span>
+                            <?php endforeach; ?>
+                        <?php endif; ?>
                     </div>
 
                     <p class="note">
@@ -557,11 +573,11 @@ $serverProfilePayload = [
                 <!-- AVAILABILITY -->
                 <section class="panel" style="margin-top:16px;">
 
-                    <h3>Volunteer Availability</h3>
+                    <h3>Community Participation Availability</h3>
 
                     <p class="panel-description">
                         Select the days when you are usually available
-                        for volunteer activities.
+                        for community activities.
                     </p>
 
                     <div class="availability-grid">
@@ -590,7 +606,7 @@ $serverProfilePayload = [
                         </div>
 
                         <div class="form-group">
-                            <label for="volunteerStatus">Volunteer Status</label>
+                            <label for="volunteerStatus">Availability Status</label>
                             <select id="volunteerStatus" name="volunteer_status">
                                 <option value="Available" <?php echo $profile['volunteer_status'] === 'Available' ? 'selected' : ''; ?>>Available</option>
                                 <option value="Unavailable" <?php echo $profile['volunteer_status'] === 'Unavailable' ? 'selected' : ''; ?>>Unavailable</option>

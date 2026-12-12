@@ -3,24 +3,24 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
 // 2. FETCH LATEST USER PROFILE DETAILS FOR HEADER
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -35,10 +35,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
         $userStmt->close();
     }
@@ -46,29 +42,14 @@ try {
     // Keep session defaults if query fails
 }
 
-$headerRoleLabel = ($accountType === 'Both') ? 'Resident and Volunteer' : $accountType;
+$headerRoleLabel = 'Community User';
 $userInitial = strtoupper(substr(trim($userName), 0, 1)) ?: 'U';
-
-// 3. HANDLE CLEAR MY LOGS ACTION IN MYSQL
-if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'clear_logs') {
-    try {
-        $delStmt = $conn->prepare("DELETE FROM activity_logs WHERE user_id = ?");
-        if ($delStmt) {
-            $delStmt->bind_param("i", $userId);
-            $delStmt->execute();
-            $delStmt->close();
-        }
-    } catch (Throwable $e) {
-        // Ignore if table does not exist yet
-    }
-    header("Location: my_activity_logs.php?cleared=1");
-    exit;
-}
 
 // Helper to infer module name from action/details if no dedicated module column exists
 function inferUserLogModule($action, $details, $explicitModule = '') {
-    if (trim($explicitModule) !== '') {
-        return trim($explicitModule);
+    $cleanExplicit = trim($explicitModule);
+    if ($cleanExplicit !== '' && strcasecmp($cleanExplicit, 'System') !== 0) {
+        return $cleanExplicit;
     }
     $text = strtolower($action . ' ' . $details);
     if (strpos($text, 'assistance') !== false || strpos($text, 'request') !== false) {
@@ -80,17 +61,21 @@ function inferUserLogModule($action, $details, $explicitModule = '') {
     if (strpos($text, 'activity') !== false || strpos($text, 'volunteer') !== false || strpos($text, 'joined') !== false) {
         return 'Community Activities';
     }
-    if (strpos($text, 'profile') !== false || strpos($text, 'skill') !== false || strpos($text, 'password') !== false) {
+    if (strpos($text, 'profile') !== false || strpos($text, 'skill') !== false) {
         return 'My Profile';
     }
-    if (strpos($text, 'login') !== false || strpos($text, 'logged in') !== false || strpos($text, 'register') !== false || strpos($text, 'logout') !== false) {
+    if (strpos($text, 'password') !== false || strpos($text, 'login') !== false || strpos($text, 'logged in') !== false || strpos($text, 'register') !== false || strpos($text, 'logout') !== false) {
         return 'Account & Security';
     }
-    return 'General';
+    return $cleanExplicit !== '' ? $cleanExplicit : 'General';
 }
 
-// 4. FETCH USER ACTIVITY LOGS FROM MYSQL
+// 3. FETCH USER ACTIVITY LOGS FROM MYSQL
 $userLogs = [];
+$todayCount = 0;
+$modulesSet = [];
+$todayYmd = date('Y-m-d');
+
 try {
     $hasModuleCol = false;
     $colCheck = $conn->query("SHOW COLUMNS FROM activity_logs LIKE 'module'");
@@ -122,6 +107,13 @@ try {
             $createdAt  = $row['created_at'] ?? '';
             $ts         = $createdAt !== '' ? strtotime($createdAt) : false;
 
+            if ($ts && date('Y-m-d', $ts) === $todayYmd) {
+                $todayCount++;
+            }
+            if ($moduleName !== '') {
+                $modulesSet[$moduleName] = true;
+            }
+
             $userLogs[] = [
                 'id'          => (int)$row['id'],
                 'description' => $description,
@@ -136,6 +128,9 @@ try {
 } catch (Throwable $e) {
     $userLogs = [];
 }
+
+$totalLogsCount = count($userLogs);
+$uniqueModuleCount = count($modulesSet);
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -144,12 +139,12 @@ try {
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>My Activity Logs | Bayanihan Hub</title>
 
-    <link rel="stylesheet" href="my_activity_logs.css">
+    <link rel="stylesheet" href="my_activity_logs.css?v=2">
 </head>
 <body>
 <div class="page">
 
-<!-- HEADER -->
+    <!-- HEADER -->
     <header class="header">
 
         <img src="../../Logo.png" alt="Bayanihan Hub Logo" class="logo">
@@ -171,7 +166,7 @@ try {
 
     <div class="layout">
 
-<aside class="sidebar">
+        <aside class="sidebar">
 
             <h2>User Dashboard</h2>
 
@@ -184,57 +179,57 @@ try {
 
             <nav class="menu" aria-label="User navigation">
 
-                <a class="menu-item" href="../user_profile_page/userdashboard.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/userdashboard.php">
                     <span class="menu-icon">⌂</span>
                     <span>Dashboard</span>
                 </a>
 
-                <a class="menu-item" href="request_assistance.php" style="text-decoration:none;">
+                <a class="menu-item" href="request_assistance.php">
                     <span class="menu-icon">✚</span>
                     <span>Request Assistance</span>
                 </a>
 
-                <a class="menu-item" href="my_requests.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_requests.php">
                     <span class="menu-icon">▤</span>
                     <span>My Requests</span>
                 </a>
 
-                <a class="menu-item" href="activities.php" style="text-decoration:none;">
+                <a class="menu-item" href="activities.php">
                     <span class="menu-icon">♧</span>
                     <span>Community Activities</span>
                 </a>
 
-                <a class="menu-item" href="my_assignments.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_assignments.php">
                     <span class="menu-icon">✓</span>
                     <span>My Assignments</span>
                 </a>
 
-                <a class="menu-item" href="qr_attend.php" style="text-decoration:none;">
+                <a class="menu-item" href="qr_attend.php">
                     <span class="menu-icon">▦</span>
                     <span>QR Code Attendance</span>
                 </a>
 
-                <a class="menu-item" href="my_participation.php" style="text-decoration:none;">
+                <a class="menu-item" href="my_participation.php">
                     <span class="menu-icon">◷</span>
                     <span>My Participation</span>
                 </a>
 
-                <a class="menu-item" href="../user_profile_page/notifications.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/notifications.php">
                     <span class="menu-icon">✉</span>
                     <span>Notifications</span>
                 </a>
 
-                <a class="menu-item" href="../user_profile_page/my_profile.php" style="text-decoration:none;">
+                <a class="menu-item" href="../user_profile_page/my_profile.php">
                     <span class="menu-icon">⚙</span>
                     <span>My Profile</span>
                 </a>
 
-                <a class="menu-item active" href="my_activity_logs.php" style="text-decoration:none;">
+                <a class="menu-item active" href="my_activity_logs.php">
                     <span class="menu-icon">▣</span>
                     <span>My Activity Logs</span>
                 </a>
 
-                <a class="menu-item logout-item" href="../user_profile_page/user_logout.php" style="text-decoration:none;">
+                <a class="menu-item logout-item" href="../user_profile_page/user_logout.php">
                     <span class="menu-icon">↪</span>
                     <span>Logout</span>
                 </a>
@@ -243,7 +238,7 @@ try {
 
         </aside>
 
-<main class="content">
+        <main class="content">
 
             <div class="page-heading">
                 <div>
@@ -256,21 +251,21 @@ try {
                     <div class="log-stat-icon">▣</div>
                     <div>
                         <small>Total Activities</small>
-                        <strong id="totalLogs">0</strong>
+                        <strong id="totalLogs"><?php echo $totalLogsCount; ?></strong>
                     </div>
                 </article>
                 <article class="log-stat">
                     <div class="log-stat-icon">◷</div>
                     <div>
                         <small>Today's Activities</small>
-                        <strong id="todayLogs">0</strong>
+                        <strong id="todayLogs"><?php echo $todayCount; ?></strong>
                     </div>
                 </article>
                 <article class="log-stat">
                     <div class="log-stat-icon">▤</div>
                     <div>
                         <small>Modules Accessed</small>
-                        <strong id="moduleCount">0</strong>
+                        <strong id="moduleCount"><?php echo $uniqueModuleCount; ?></strong>
                     </div>
                 </article>
             </section>
@@ -298,10 +293,6 @@ try {
                             <option value="30days">Last 30 Days</option>
                         </select>
                     </div>
-
-                    <button type="button" class="log-button danger" id="clearLogs">
-                        Clear My Logs
-                    </button>
                 </div>
 
                 <div class="logs-table-wrap">
@@ -315,12 +306,23 @@ try {
                             </tr>
                         </thead>
                         <tbody id="logsTableBody">
-                            <tr>
-                                <td colspan="4" class="log-empty">
-                                    <strong>No activity records yet</strong>
-                                    Your activity history will appear here.
-                                </td>
-                            </tr>
+                            <?php if (empty($userLogs)): ?>
+                                <tr>
+                                    <td colspan="4" class="log-empty">
+                                        <strong>No activity records yet</strong>
+                                        Your activity history will appear here.
+                                    </td>
+                                </tr>
+                            <?php else: ?>
+                                <?php foreach ($userLogs as $log): ?>
+                                    <tr>
+                                        <td><?php echo htmlspecialchars($log['description']); ?></td>
+                                        <td><span class="module-badge"><?php echo htmlspecialchars($log['module']); ?></span></td>
+                                        <td><?php echo htmlspecialchars($log['dateLabel']); ?></td>
+                                        <td><?php echo htmlspecialchars($log['timeLabel']); ?></td>
+                                    </tr>
+                                <?php endforeach; ?>
+                            <?php endif; ?>
                         </tbody>
                     </table>
                 </div>
@@ -334,9 +336,7 @@ try {
 
     </div>
 
-<!-- FOOTER: SAME FORMAT AS ADMIN DASHBOARD -->
     <footer class="footer">
-
         <strong>
             Bayanihan Hub: Community Volunteer and Assistance Coordination System
         </strong>
@@ -348,15 +348,9 @@ try {
         <p>
             &copy; <?php echo date("Y"); ?> Bayanihan Hub. All rights reserved.
         </p>
-
     </footer>
 
 </div>
-
-<!-- HIDDEN FORM FOR CLEARING LOGS IN MYSQL -->
-<form id="clearLogsForm" method="POST" action="my_activity_logs.php" style="display:none;">
-    <input type="hidden" name="form_action" value="clear_logs">
-</form>
 
 <script>
 window.SERVER_USER_ACTIVITY_LOGS = <?php echo json_encode($userLogs, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;

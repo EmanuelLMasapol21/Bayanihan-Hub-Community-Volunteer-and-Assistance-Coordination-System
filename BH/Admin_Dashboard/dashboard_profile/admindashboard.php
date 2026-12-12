@@ -1,14 +1,16 @@
 <?php
 session_start();
+date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -29,7 +31,7 @@ function getTableCount($conn, $sql) {
     return 0;
 }
 
-$totalUsers      = getTableCount($conn, "SELECT COUNT(*) AS total FROM users WHERE role = 'user'");
+$totalUsers      = getTableCount($conn, "SELECT COUNT(*) AS total FROM users WHERE LOWER(role) != 'admin' AND LOWER(account_type) != 'admin'");
 $totalRequests   = getTableCount($conn, "SELECT COUNT(*) AS total FROM assistance_requests");
 $totalActivities = getTableCount($conn, "SELECT COUNT(*) AS total FROM activities");
 $totalAttendance = getTableCount($conn, "SELECT COUNT(*) AS total FROM attendance_records");
@@ -37,7 +39,7 @@ $totalAttendance = getTableCount($conn, "SELECT COUNT(*) AS total FROM attendanc
 // 3. FETCH RECENT ASSISTANCE REQUESTS
 $recentRequests = [];
 try {
-    $reqResult = $conn->query("SELECT id, request_type, status, created_at FROM assistance_requests ORDER BY created_at DESC LIMIT 5");
+    $reqResult = $conn->query("SELECT id, reference_code, request_type, status, created_at FROM assistance_requests ORDER BY created_at DESC, id DESC LIMIT 5");
     if ($reqResult) {
         while ($row = $reqResult->fetch_assoc()) {
             $recentRequests[] = $row;
@@ -53,7 +55,7 @@ try {
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Admin Dashboard | Bayanihan Hub</title>
-    <link rel="stylesheet" href="admindashboard.css">
+    <link rel="stylesheet" href="admindashboard.css?v=2">
 </head>
 
 <body>
@@ -96,57 +98,57 @@ try {
 
             <nav class="menu" aria-label="Admin navigation">
 
-                <a class="menu-item active" href="admindashboard.php" style="text-decoration:none;">
+                <a class="menu-item active" href="admindashboard.php">
                     <span class="menu-icon">⌂</span>
                     <span>Dashboard</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/user_management.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/user_management.php">
                     <span class="menu-icon">♙</span>
                     <span>User Management</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/assistance_requests.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/assistance_requests.php">
                     <span class="menu-icon">▤</span>
                     <span>Assistance Requests</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/community_activities.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/community_activities.php">
                     <span class="menu-icon">✚</span>
                     <span>Community Activities and Assignments</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/qr_attendance.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/qr_attendance.php">
                     <span class="menu-icon">▦</span>
                     <span>QR Code Attendance</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/attendance_records.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/attendance_records.php">
                     <span class="menu-icon">▧</span>
                     <span>Attendance Records</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/notifications_email.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/notifications_email.php">
                     <span class="menu-icon">✉</span>
                     <span>Notifications and Email</span>
                 </a>
 
-                <a class="menu-item" href="../activity_page/reports.php" style="text-decoration:none;">
+                <a class="menu-item" href="../activity_page/reports.php">
                     <span class="menu-icon">▥</span>
                     <span>Reports and Records</span>
                 </a>
 
-                <a class="menu-item" href="admin_profile.php" style="text-decoration:none;">
+                <a class="menu-item" href="admin_profile.php">
                     <span class="menu-icon">⚙</span>
                     <span>My Profile</span>
                 </a>
 
-                <a class="menu-item" href="admin_logs.php" style="text-decoration:none;">
+                <a class="menu-item" href="admin_logs.php">
                     <span class="menu-icon">◷</span>
                     <span>My Activity Logs</span>
                 </a>
 
-                <a class="menu-item logout-item" href="admin_logout.php" style="text-decoration:none;">
+                <a class="menu-item logout-item" href="admin_logout.php">
                     <span class="menu-icon">↪</span>
                     <span>Logout</span>
                 </a>
@@ -166,7 +168,7 @@ try {
                     <h3>Welcome to Bayanihan Hub, <?php echo htmlspecialchars($adminName); ?>!</h3>
 
                     <p>
-                        Your central workspace for managing community volunteers,
+                        Your central workspace for managing community users,
                         assistance requests, activities, attendance, notifications,
                         and records.
                     </p>
@@ -190,7 +192,7 @@ try {
                     <div class="stat-info">
                         <h3>Registered Users</h3>
                         <div class="stat-number"><?php echo $totalUsers; ?></div>
-                        <p>User accounts overview</p>
+                        <p>Community user accounts</p>
                     </div>
                 </article>
 
@@ -212,7 +214,7 @@ try {
                     <div class="stat-info">
                         <h3>Community Activities</h3>
                         <div class="stat-number"><?php echo $totalActivities; ?></div>
-                        <p>Activities and volunteer assignments</p>
+                        <p>Activities and assignments</p>
                     </div>
                 </article>
 
@@ -263,14 +265,20 @@ try {
                                 <?php else: ?>
                                     <?php foreach ($recentRequests as $req): ?>
                                         <?php
-                                            $statusRaw = strtolower(trim($req['status'] ?? 'pending'));
+                                            $statusLabel = trim((string)($req['status'] ?? 'Pending'));
+                                            if ($statusLabel === 'Under Review') {
+                                                $statusLabel = 'In Progress';
+                                            }
+                                            $statusRaw = strtolower($statusLabel);
                                             $statusClass = 'pending';
                                             if ($statusRaw === 'approved' || $statusRaw === 'completed') {
                                                 $statusClass = 'approved';
                                             } elseif ($statusRaw === 'for review' || $statusRaw === 'in progress') {
                                                 $statusClass = 'review';
                                             }
-                                            $formattedId = 'BH-' . str_pad((string)$req['id'], 3, '0', STR_PAD_LEFT);
+                                            $formattedId = !empty($req['reference_code'])
+                                                ? $req['reference_code']
+                                                : 'BH-AR' . str_pad((string)$req['id'], 3, '0', STR_PAD_LEFT);
                                             $formattedDate = !empty($req['created_at']) ? date('M d, Y', strtotime($req['created_at'])) : '--';
                                         ?>
                                         <tr>
@@ -279,7 +287,7 @@ try {
                                             <td><?php echo htmlspecialchars($formattedDate); ?></td>
                                             <td>
                                                 <span class="status <?php echo $statusClass; ?>">
-                                                    <?php echo htmlspecialchars($req['status']); ?>
+                                                    <?php echo htmlspecialchars($statusLabel); ?>
                                                 </span>
                                             </td>
                                         </tr>
@@ -303,37 +311,37 @@ try {
 
                     <div class="module-list">
 
-                        <div class="module">
+                        <a class="module" href="../activity_page/user_management.php" style="text-decoration:none; color:inherit;">
                             <span class="module-icon">♙</span>
                             <div>
                                 <strong>User Management</strong>
                                 <small>Manage user accounts and information.</small>
                             </div>
-                        </div>
+                        </a>
 
-                        <div class="module">
+                        <a class="module" href="../activity_page/community_activities.php" style="text-decoration:none; color:inherit;">
                             <span class="module-icon">✚</span>
                             <div>
                                 <strong>Community Activities and Assignments</strong>
-                                <small>Organize activities and volunteer assignments.</small>
+                                <small>Organize activities and user assignments.</small>
                             </div>
-                        </div>
+                        </a>
 
-                        <div class="module">
+                        <a class="module" href="../activity_page/notifications_email.php" style="text-decoration:none; color:inherit;">
                             <span class="module-icon">✉</span>
                             <div>
                                 <strong>Notifications and Email</strong>
                                 <small>Prepare community announcements and updates.</small>
                             </div>
-                        </div>
+                        </a>
 
-                        <div class="module">
+                        <a class="module" href="../activity_page/reports.php" style="text-decoration:none; color:inherit;">
                             <span class="module-icon">▥</span>
                             <div>
                                 <strong>Reports and Records</strong>
                                 <small>Review community assistance and system records.</small>
                             </div>
-                        </div>
+                        </a>
 
                     </div>
 

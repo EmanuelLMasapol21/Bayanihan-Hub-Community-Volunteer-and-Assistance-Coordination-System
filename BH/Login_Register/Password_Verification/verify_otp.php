@@ -15,38 +15,47 @@ $resetEmail     = $_SESSION['reset_email'];
 $errorMessage   = '';
 $successMessage = '';
 
-// 2. HANDLE DIRECT RESEND OTP REQUEST
+// 2. HANDLE DIRECT RESEND OTP REQUEST (WITH 60-SECOND COOLDOWN)
 if (isset($_GET['resend']) && $_GET['resend'] === '1') {
-    try {
-        $uStmt = $conn->prepare("SELECT first_name FROM users WHERE id = ? LIMIT 1");
-        if ($uStmt) {
-            $uStmt->bind_param("i", $resetUserId);
-            $uStmt->execute();
-            $uRow = $uStmt->get_result()->fetch_assoc();
-            $uStmt->close();
+    $lastResend = (int)($_SESSION['otp_last_resend'] ?? 0);
+    $secondsLeft = 60 - (time() - $lastResend);
 
-            if ($uRow) {
-                $newOtp = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
-                $newExp = date('Y-m-d H:i:s', strtotime('+15 minutes'));
+    if ($secondsLeft > 0) {
+        $errorMessage = "Please wait {$secondsLeft} seconds before requesting another verification code.";
+    } else {
+        try {
+            $uStmt = $conn->prepare("SELECT first_name FROM users WHERE id = ? LIMIT 1");
+            if ($uStmt) {
+                $uStmt->bind_param("i", $resetUserId);
+                $uStmt->execute();
+                $uRow = $uStmt->get_result()->fetch_assoc();
+                $uStmt->close();
 
-                $upd = $conn->prepare("UPDATE users SET reset_token = ?, reset_expires = ? WHERE id = ?");
-                $upd->bind_param("ssi", $newOtp, $newExp, $resetUserId);
+                if ($uRow) {
+                    $newOtp = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
+                    $newExp = date('Y-m-d H:i:s', strtotime('+15 minutes'));
 
-                if ($upd->execute()) {
-                    $upd->close();
-                    if (sendEmailOtp($resetEmail, $uRow['first_name'] ?? 'User', $newOtp)) {
-                        $successMessage = 'A new 6-digit verification code has been sent to ' . $resetEmail . '.';
+                    $upd = $conn->prepare("UPDATE users SET reset_token = ?, reset_expires = ? WHERE id = ?");
+                    $upd->bind_param("ssi", $newOtp, $newExp, $resetUserId);
+
+                    if ($upd->execute()) {
+                        $upd->close();
+                        if (sendEmailOtp($resetEmail, $uRow['first_name'] ?? 'User', $newOtp)) {
+                            $_SESSION['otp_last_resend'] = time();
+                            $_SESSION['otp_attempts']    = 0;
+                            $successMessage = 'A new 6-digit verification code has been sent to ' . $resetEmail . '.';
+                        } else {
+                            $errorMessage = 'Unable to send the verification email right now. Please try again later.';
+                        }
                     } else {
-                        $errorMessage = 'Unable to send the verification email right now. Please check your SMTP settings or internet connection.';
+                        $upd->close();
+                        $errorMessage = 'Unable to generate a new verification code right now. Please try again.';
                     }
-                } else {
-                    $errorMessage = 'Unable to generate a new verification code right now. Please try again.';
-                    $upd->close();
                 }
             }
+        } catch (Throwable $e) {
+            $errorMessage = 'Unable to resend OTP right now. Please try again.';
         }
-    } catch (Throwable $e) {
-        $errorMessage = 'Database error while resending OTP. Please try again.';
     }
 }
 
@@ -81,17 +90,41 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if (!$row || empty($row['reset_token'])) {
                     $errorMessage = 'No active verification code found. Please click "Resend OTP" to get a new code.';
                 } elseif (!empty($row['reset_expires']) && strtotime($row['reset_expires']) < time()) {
+                    // Clear expired token immediately
+                    $clearExp = $conn->prepare("UPDATE users SET reset_token = NULL, reset_expires = NULL WHERE id = ?");
+                    if ($clearExp) {
+                        $clearExp->bind_param("i", $resetUserId);
+                        $clearExp->execute();
+                        $clearExp->close();
+                    }
                     $errorMessage = 'Your verification code has expired. Please click "Resend OTP" to get a new code.';
                 } elseif (!hash_equals((string)$row['reset_token'], $enteredOtp)) {
-                    $errorMessage = 'Invalid verification code. Please check the 6-digit code and try again.';
+                    $_SESSION['otp_attempts'] = (int)($_SESSION['otp_attempts'] ?? 0) + 1;
+
+                    if ($_SESSION['otp_attempts'] >= 5) {
+                        // Invalidate OTP after 5 failed attempts to stop brute-force guessing
+                        $lockStmt = $conn->prepare("UPDATE users SET reset_token = NULL, reset_expires = NULL WHERE id = ?");
+                        if ($lockStmt) {
+                            $lockStmt->bind_param("i", $resetUserId);
+                            $lockStmt->execute();
+                            $lockStmt->close();
+                        }
+                        $_SESSION['otp_attempts'] = 0;
+                        $errorMessage = 'Too many incorrect attempts. Your verification code has been invalidated—please click "Resend OTP" to request a new one.';
+                    } else {
+                        $remaining = 5 - $_SESSION['otp_attempts'];
+                        $errorMessage = "Invalid verification code. Please check the 6-digit code and try again ({$remaining} attempts remaining).";
+                    }
                 } else {
+                    session_regenerate_id(true);
                     $_SESSION['reset_verified'] = true;
+                    unset($_SESSION['otp_attempts']);
                     header("Location: reset_password_updated.php");
                     exit;
                 }
             }
         } catch (Throwable $e) {
-            $errorMessage = 'Database error while verifying OTP. Please try again.';
+            $errorMessage = 'Unable to verify OTP right now. Please try again.';
         }
     }
 }
@@ -154,45 +187,45 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </p>
 
                 <?php if ($successMessage !== ''): ?>
-                    <div style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20; font-size:14px;">
+                    <div role="status" aria-live="polite" style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20; font-size:14px;">
                         <?php echo htmlspecialchars($successMessage); ?>
                     </div>
                 <?php endif; ?>
 
                 <?php if ($errorMessage !== ''): ?>
-                    <div style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
+                    <div role="alert" aria-live="polite" style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
                         <?php echo htmlspecialchars($errorMessage); ?>
                     </div>
                 <?php endif; ?>
 
-                <form action="verify_otp.php" method="POST">
+                <form id="otpForm" action="verify_otp.php" method="POST">
                     <div class="form-group">
                         <label for="otp1">One-Time Password</label>
 
                         <div class="otp-grid">
                             <input id="otp1" name="otp1" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 autocomplete="one-time-code"
                                 aria-label="OTP digit 1" required>
 
                             <input name="otp2" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 aria-label="OTP digit 2" required>
 
                             <input name="otp3" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 aria-label="OTP digit 3" required>
 
                             <input name="otp4" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 aria-label="OTP digit 4" required>
 
                             <input name="otp5" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 aria-label="OTP digit 5" required>
 
                             <input name="otp6" type="text"
-                                inputmode="numeric" maxlength="1"
+                                inputmode="numeric" pattern="[0-9]" maxlength="1"
                                 aria-label="OTP digit 6" required>
                         </div>
 
@@ -201,7 +234,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                     </div>
 
-                    <button class="primary-button" type="submit">
+                    <button class="primary-button" id="verifyBtn" type="submit">
                         VERIFY OTP
                     </button>
                 </form>

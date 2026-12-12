@@ -5,12 +5,13 @@ require_once '../../db_connect.php';
 require_once '../../send_otp.php';
 
 // 1. SECURITY & ROLE GUARD: Only 'admin' can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] !== 'admin') {
+if (strtolower(trim((string)$sessionRole)) !== 'admin') {
     header("Location: ../../User_Dashboard/user_profile_page/userdashboard.php");
     exit;
 }
@@ -35,28 +36,107 @@ function recordAssistanceAdminLog($conn, $adminId, $action, $details) {
     }
 }
 
-// 2. ENSURE assistance_requests.status ENUM SUPPORTS 'In Progress'
+function sendInAppAndEmailAlert($conn, array $userIds, $notifType, $title, $message) {
+    $cleanIds = array_values(array_unique(array_filter(array_map('intval', $userIds), fn($id) => $id > 0)));
+    if (empty($cleanIds)) return 0;
+
+    try {
+        $notifStmt = $conn->prepare(
+            "INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at)
+             VALUES (?, ?, ?, 'Both', ?, 0, NOW())"
+        );
+        if ($notifStmt) {
+            foreach ($cleanIds as $uid) {
+                $notifStmt->bind_param("isss", $uid, $title, $notifType, $message);
+                $notifStmt->execute();
+            }
+            $notifStmt->close();
+        }
+        return sendBulkNotificationEmails($conn, $cleanIds, $notifType, $title, $message);
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
+
+// 2. ENSURE assistance_requests SUPPORTS 'For Verification', MULTI-ASSIGNMENT & COMPLETION PROOF
 try {
     $colStatus = $conn->query("SHOW COLUMNS FROM assistance_requests LIKE 'status'");
     if ($colStatus && $rowCol = $colStatus->fetch_assoc()) {
-        if (strpos($rowCol['Type'], "'In Progress'") === false) {
+        if (strpos($rowCol['Type'], "'For Verification'") === false || strpos($rowCol['Type'], "'In Progress'") === false) {
             $conn->query(
-                "ALTER TABLE assistance_requests 
-                 MODIFY COLUMN status ENUM('Pending', 'Under Review', 'In Progress', 'Approved', 'Completed', 'Rejected') NOT NULL DEFAULT 'Pending'"
+                "ALTER TABLE assistance_requests
+                 MODIFY COLUMN status ENUM('Pending', 'Under Review', 'Approved', 'In Progress', 'For Verification', 'Completed', 'Rejected') NOT NULL DEFAULT 'Pending'"
             );
+        }
+    }
+
+    $requiredCols = [
+        'assigned_user_ids' => "ALTER TABLE assistance_requests ADD COLUMN assigned_user_ids TEXT NULL AFTER admin_notes",
+        'completion_flag'   => "ALTER TABLE assistance_requests ADD COLUMN completion_flag ENUM('Pending', 'Done') NOT NULL DEFAULT 'Pending' AFTER assigned_user_ids",
+        'completion_proof'  => "ALTER TABLE assistance_requests ADD COLUMN completion_proof VARCHAR(255) NULL AFTER completion_flag",
+        'completion_notes'  => "ALTER TABLE assistance_requests ADD COLUMN completion_notes TEXT NULL AFTER completion_proof",
+        'completed_by'      => "ALTER TABLE assistance_requests ADD COLUMN completed_by INT NULL AFTER completion_notes",
+        'completed_at'      => "ALTER TABLE assistance_requests ADD COLUMN completed_at DATETIME NULL AFTER completed_by"
+    ];
+
+    foreach ($requiredCols as $colName => $alterSql) {
+        $checkCol = $conn->query("SHOW COLUMNS FROM assistance_requests LIKE '{$colName}'");
+        if ($checkCol && $checkCol->num_rows === 0) {
+            $conn->query($alterSql);
         }
     }
 } catch (Throwable $e) {
     // Continue safely if schema is already compatible
 }
 
-// 3. HANDLE REQUEST STATUS & REMARKS UPDATE
+// 3. FETCH ACTIVE COMMUNITY USERS FOR MULTI-USER ASSIGNMENT
+$assignableUsersList = [];
+$userNameMap = [];
+$activeCommunityUserIds = [];
+try {
+    $uRes = $conn->query(
+        "SELECT id, first_name, middle_name, last_name, skills, availability, role, account_type, status
+         FROM users
+         ORDER BY first_name ASC, last_name ASC"
+    );
+    if ($uRes) {
+        while ($uRow = $uRes->fetch_assoc()) {
+            $uid = (int)$uRow['id'];
+            $fullName = trim(implode(' ', array_filter([
+                $uRow['first_name'] ?? '',
+                $uRow['middle_name'] ?? '',
+                $uRow['last_name'] ?? ''
+            ])));
+            $userNameMap[$uid] = $fullName !== '' ? $fullName : "User #{$uid}";
+
+            $isAdmin = (strtolower(trim((string)($uRow['role'] ?? ''))) === 'admin' || strtolower(trim((string)($uRow['account_type'] ?? ''))) === 'admin');
+            $isActive = (strtolower(trim((string)($uRow['status'] ?? 'active'))) === 'active');
+
+            if (!$isAdmin) {
+                $activeCommunityUserIds[$uid] = true;
+                if ($isActive) {
+                    $assignableUsersList[] = [
+                        'id'           => $uid,
+                        'name'         => $userNameMap[$uid],
+                        'skills'       => trim((string)($uRow['skills'] ?? '')),
+                        'availability' => trim((string)($uRow['availability'] ?? 'Flexible'))
+                    ];
+                }
+            }
+        }
+    }
+} catch (Throwable $e) {
+    $assignableUsersList = [];
+}
+
+// 4. HANDLE VIEW & EDIT REQUEST SUBMISSION (ASSIGNMENT, PROOF VERIFICATION & STATUS UPDATE)
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === 'update_request') {
     $requestId = (int)($_POST['request_id'] ?? 0);
     $newStatus = trim($_POST['status'] ?? 'Pending');
     $adminNote = trim($_POST['admin_remarks'] ?? '');
+    $rawAssigned = isset($_POST['assigned_users']) && is_array($_POST['assigned_users']) ? $_POST['assigned_users'] : [];
 
-    $allowedStatuses = ['Pending', 'Under Review', 'In Progress', 'Approved', 'Rejected', 'Completed'];
+    $allowedStatuses = ['Pending', 'Approved', 'In Progress', 'For Verification', 'Completed', 'Rejected'];
     if (!in_array($newStatus, $allowedStatuses, true)) {
         $newStatus = 'Pending';
     }
@@ -66,16 +146,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
         $flashType = 'error';
     } else {
         try {
-            // Fetch request owner & type before updating so we can notify and log accurately
-            $infoSql = "SELECT ar.user_id, ar.reference_code, ar.request_type, u.first_name, u.last_name
+            $infoSql = "SELECT ar.user_id, ar.reference_code, ar.request_type, ar.title, ar.location,
+                               ar.status AS prev_status, ar.admin_notes AS prev_notes,
+                               ar.assigned_user_ids, ar.completion_flag, u.first_name, u.last_name
                         FROM assistance_requests ar
                         LEFT JOIN users u ON ar.user_id = u.id
                         WHERE ar.id = ? LIMIT 1";
             $infoStmt = $conn->prepare($infoSql);
+
             $residentId = 0;
             $reqType = 'Assistance Request';
-            $residentName = 'Resident';
+            $reqTitle = '';
+            $reqLocation = '';
+            $residentName = 'Applicant';
             $refCode = '';
+            $prevStatus = 'Pending';
+            $prevNotes = '';
+            $prevAssignedIds = [];
+            $prevFlag = 'Pending';
 
             if ($infoStmt) {
                 $infoStmt->bind_param("i", $requestId);
@@ -84,6 +172,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                     $residentId = (int)$infoRow['user_id'];
                     $refCode = trim((string)($infoRow['reference_code'] ?? ''));
                     $reqType = $infoRow['request_type'] ?? 'Assistance Request';
+                    $reqTitle = trim((string)($infoRow['title'] ?? ''));
+                    $reqLocation = trim((string)($infoRow['location'] ?? ''));
+                    $prevStatus = trim((string)($infoRow['prev_status'] ?? 'Pending'));
+                    $prevNotes = trim((string)($infoRow['prev_notes'] ?? ''));
+                    $prevFlag = trim((string)($infoRow['completion_flag'] ?? 'Pending'));
+
+                    $prevRaw = trim((string)($infoRow['assigned_user_ids'] ?? ''));
+                    if ($prevRaw !== '') {
+                        $prevAssignedIds = array_values(array_unique(array_filter(array_map('intval', explode(',', $prevRaw)), fn($id) => $id > 0)));
+                    }
+
                     $fullName = trim(($infoRow['first_name'] ?? '') . ' ' . ($infoRow['last_name'] ?? ''));
                     if ($fullName !== '') {
                         $residentName = $fullName;
@@ -92,50 +191,106 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                 $infoStmt->close();
             }
 
-            $updStmt = $conn->prepare("UPDATE assistance_requests SET status = ?, admin_notes = ? WHERE id = ?");
-            $updStmt->bind_param("ssi", $newStatus, $adminNote, $requestId);
+            // Sanitize assigned user IDs: only active community users, never the applicant themselves
+            $assignedIds = array_values(array_unique(array_filter(
+                array_map('intval', $rawAssigned),
+                fn($uid) => $uid > 0 && $uid !== $residentId && isset($activeCommunityUserIds[$uid])
+            )));
+            $assignedIdsCsv = !empty($assignedIds) ? implode(',', $assignedIds) : null;
+
+            // Sync completion_flag with Admin review decision
+            $newFlag = $prevFlag;
+            if ($newStatus === 'Completed') {
+                $newFlag = 'Done';
+            } elseif (in_array($newStatus, ['Pending', 'Approved', 'In Progress'], true)) {
+                $newFlag = 'Pending';
+            }
+
+            $updStmt = $conn->prepare(
+                "UPDATE assistance_requests
+                 SET status = ?, admin_notes = ?, assigned_user_ids = ?, completion_flag = ?
+                 WHERE id = ?"
+            );
+            $updStmt->bind_param("ssssi", $newStatus, $adminNote, $assignedIdsCsv, $newFlag, $requestId);
 
             if ($updStmt->execute()) {
                 $updStmt->close();
                 $displayReqId = $refCode !== '' ? $refCode : 'BH-AR' . str_pad((string)$requestId, 3, '0', STR_PAD_LEFT);
                 $emailed = 0;
 
-                // Notify the resident in-app AND via email about their assistance request update
-                if ($residentId > 0) {
-                    try {
-                        $notifTitle = "Assistance Request Update ({$displayReqId}): {$newStatus}";
-                        $notifMsg = "Your {$reqType} request ({$displayReqId}) status is now \"{$newStatus}\".";
-                        if ($adminNote !== '') {
-                            $notifMsg .= "\n\nAdministrator Remarks: {$adminNote}";
-                        }
-
-                        // Save in-app notification to MySQL
-                        $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at) VALUES (?, ?, 'Assistance Request Decision', 'Both', ?, 0, NOW())");
-                        if ($notifStmt) {
-                            $notifStmt->bind_param("iss", $residentId, $notifTitle, $notifMsg);
-                            $notifStmt->execute();
-                            $notifStmt->close();
-                        }
-
-                        // Send email copy via PHPMailer
-                        $emailed = sendBulkNotificationEmails(
-                            $conn,
-                            [$residentId],
-                            'Assistance Request Decision',
-                            $notifTitle,
-                            $notifMsg
-                        );
-                    } catch (Throwable $e) {
-                        // Ignore if notifications table or SMTP fails
+                // 1. Notify the applicant (community user) about status/assignment updates
+                if ($residentId > 0 && isset($activeCommunityUserIds[$residentId])) {
+                    $notifTitle = "Assistance Request Update ({$displayReqId}): {$newStatus}";
+                    $notifMsg = "Your {$reqType} request ({$displayReqId}) status is now \"{$newStatus}\".";
+                    if (!empty($assignedIds)) {
+                        $assignedNamesStr = implode(', ', array_map(fn($id) => $userNameMap[$id], $assignedIds));
+                        $notifMsg .= "\nAssigned Responders: {$assignedNamesStr}";
                     }
+                    if ($adminNote !== '') {
+                        $notifMsg .= "\n\nAdministrator Remarks: {$adminNote}";
+                    }
+
+                    $emailed += sendInAppAndEmailAlert(
+                        $conn,
+                        [$residentId],
+                        'Assistance Request Update',
+                        $notifTitle,
+                        $notifMsg
+                    );
                 }
 
-                // Log administrator action
+                // 2. Notify newly assigned community users so they can act on the request
+                $newlyAssignedIds = array_values(array_diff($assignedIds, $prevAssignedIds));
+                if (!empty($newlyAssignedIds)) {
+                    $assignTitle = "New Assistance Assignment ({$displayReqId})";
+                    $assignMsg = "You have been assigned by an administrator to assist with {$reqType} ({$displayReqId}) for {$residentName}.";
+                    if ($reqTitle !== '') {
+                        $assignMsg .= "\nSubject: {$reqTitle}";
+                    }
+                    if ($reqLocation !== '') {
+                        $assignMsg .= "\nLocation: {$reqLocation}";
+                    }
+                    if ($adminNote !== '') {
+                        $assignMsg .= "\nInstructions: {$adminNote}";
+                    }
+                    $assignMsg .= "\n\nOnce completed, please submit your completion proof in your User Dashboard for administrator verification.";
+
+                    $emailed += sendInAppAndEmailAlert(
+                        $conn,
+                        $newlyAssignedIds,
+                        'Activity Assignment',
+                        $assignTitle,
+                        $assignMsg
+                    );
+                }
+
+                // 3. Notify already-assigned responders if status or remarks changed
+                $existingAssignedIds = array_values(array_intersect($assignedIds, $prevAssignedIds));
+                if (!empty($existingAssignedIds) && ($newStatus !== $prevStatus || $adminNote !== $prevNotes)) {
+                    $responderUpdateTitle = "Assigned Request Updated ({$displayReqId}): {$newStatus}";
+                    $responderUpdateMsg = "An assistance request you are assigned to ({$displayReqId} - {$reqType} for {$residentName}) was updated to \"{$newStatus}\".";
+                    if ($adminNote !== '') {
+                        $responderUpdateMsg .= "\nAdministrator Remarks: {$adminNote}";
+                    }
+
+                    $emailed += sendInAppAndEmailAlert(
+                        $conn,
+                        $existingAssignedIds,
+                        'Assistance Request Update',
+                        $responderUpdateTitle,
+                        $responderUpdateMsg
+                    );
+                }
+
+                // 4. Log administrator action
+                $assignedSummary = !empty($assignedIds)
+                    ? ' | Assigned: ' . implode(', ', array_map(fn($id) => $userNameMap[$id], $assignedIds))
+                    : '';
                 recordAssistanceAdminLog(
                     $conn,
                     $currentAdminId,
-                    'Updated assistance request status',
-                    "Updated {$displayReqId} ({$reqType} for {$residentName}) to {$newStatus}"
+                    'Updated assistance request',
+                    "Updated {$displayReqId} ({$reqType} for {$residentName}) to {$newStatus}{$assignedSummary}"
                 );
 
                 header("Location: assistance_requests.php?msg=updated&id=" . urlencode($displayReqId) . "&emailed=" . $emailed);
@@ -146,7 +301,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['form_action'] ?? '') === '
                 $updStmt->close();
             }
         } catch (Throwable $e) {
-            $flashMessage = 'Database error while updating request. Ensure the assistance_requests table exists.';
+            $flashMessage = 'Database error while updating request. Please try again.';
             $flashType = 'error';
         }
     }
@@ -156,16 +311,18 @@ if (isset($_GET['msg']) && $_GET['msg'] === 'updated') {
     $updatedIdLabel = trim($_GET['id'] ?? 'Request');
     $emailedFlag = (int)($_GET['emailed'] ?? 0);
     $flashMessage = $emailedFlag > 0
-        ? "Assistance request ({$updatedIdLabel}) has been updated and the resident was notified in-app and via email!"
-        : "Assistance request ({$updatedIdLabel}) has been updated and the resident was notified.";
+        ? "Assistance request ({$updatedIdLabel}) updated and notifications/emails were sent!"
+        : "Assistance request ({$updatedIdLabel}) has been updated.";
     $flashType = 'success';
 }
 
-// 4. FETCH LIVE ASSISTANCE REQUESTS FROM MYSQL
+// 5. FETCH LIVE ASSISTANCE REQUESTS FROM MYSQL
 $requestsList = [];
 try {
     $sql = "SELECT ar.id, ar.reference_code, ar.user_id, ar.request_type, ar.title, ar.urgency, ar.description,
-                   ar.location AS request_address, ar.status, ar.admin_notes, ar.created_at,
+                   ar.location AS request_address, ar.status, ar.admin_notes,
+                   ar.assigned_user_ids, ar.completion_flag, ar.completion_proof, ar.completion_notes,
+                   ar.completed_by, ar.completed_at, ar.created_at,
                    u.first_name, u.middle_name, u.last_name, u.phone, u.email, u.address AS user_address
             FROM assistance_requests ar
             LEFT JOIN users u ON ar.user_id = u.id
@@ -192,22 +349,48 @@ try {
                 ? $row['reference_code']
                 : 'BH-AR' . str_pad((string)$reqId, 3, '0', STR_PAD_LEFT);
 
+            // Parse assigned user IDs & resolve display names
+            $assignedIds = [];
+            $assignedNames = [];
+            $rawCsv = trim((string)($row['assigned_user_ids'] ?? ''));
+            if ($rawCsv !== '') {
+                foreach (explode(',', $rawCsv) as $idPart) {
+                    $uid = (int)trim($idPart);
+                    if ($uid > 0 && isset($userNameMap[$uid])) {
+                        $assignedIds[] = $uid;
+                        $assignedNames[] = $userNameMap[$uid];
+                    }
+                }
+            }
+
+            $completedById = (int)($row['completed_by'] ?? 0);
+            $completedAtRaw = $row['completed_at'] ?? '';
+            $completedTs = $completedAtRaw !== '' ? strtotime($completedAtRaw) : false;
+
             $requestsList[] = [
-                'dbId'       => $reqId,
-                'displayId'  => $displayId,
-                'firstName'  => $row['first_name'] ?? 'Unknown',
-                'middleName' => $row['middle_name'] ?? '',
-                'lastName'   => $row['last_name'] ?? 'Resident',
-                'phone'      => $row['phone'] ?? '',
-                'email'      => $row['email'] ?? '',
-                'address'    => $addressText,
-                'type'       => $row['request_type'] ?? 'General Assistance',
-                'urgency'    => $row['urgency'] ?? 'Normal',
-                'date'       => $ts ? date('Y-m-d', $ts) : '',
-                'dateLabel'  => $ts ? date('M d, Y', $ts) : '—',
-                'reason'     => $row['description'] ?? '',
-                'status'     => $statusRaw,
-                'note'       => $row['admin_notes'] ?? ''
+                'dbId'              => $reqId,
+                'userId'            => (int)$row['user_id'],
+                'displayId'         => $displayId,
+                'firstName'         => $row['first_name'] ?? 'Unknown',
+                'middleName'        => $row['middle_name'] ?? '',
+                'lastName'          => $row['last_name'] ?? 'Applicant',
+                'phone'             => $row['phone'] ?? '',
+                'email'             => $row['email'] ?? '',
+                'address'           => $addressText,
+                'type'              => $row['request_type'] ?? 'General Assistance',
+                'urgency'           => $row['urgency'] ?? 'Normal',
+                'date'              => $ts ? date('Y-m-d', $ts) : '',
+                'dateLabel'         => $ts ? date('M d, Y', $ts) : '—',
+                'reason'            => $row['description'] ?? '',
+                'status'            => $statusRaw,
+                'note'              => $row['admin_notes'] ?? '',
+                'assignedUserIds'   => $assignedIds,
+                'assignedUserNames' => $assignedNames,
+                'completionFlag'    => $row['completion_flag'] ?? 'Pending',
+                'completionProof'   => $row['completion_proof'] ?? '',
+                'completionNotes'   => $row['completion_notes'] ?? '',
+                'completedByName'   => $completedById > 0 ? ($userNameMap[$completedById] ?? "User #{$completedById}") : '',
+                'completedAtLabel'  => $completedTs ? date('M d, Y h:i A', $completedTs) : ''
             ];
         }
     }
@@ -221,7 +404,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Assistance Requests | Bayanihan Hub</title>
-<link rel="stylesheet" href="assistance_requests.css">
+<link rel="stylesheet" href="assistance_requests.css?v=2">
 </head>
 
 <body>
@@ -318,14 +501,14 @@ try {
         <div>
             <h2>Assistance Requests</h2>
             <p>
-                Review submitted assistance requests, approve or reject applications,
-                and monitor their progress until completion.
+                Review submitted assistance requests, assign community responders,
+                and verify completion proofs before marking requests done.
             </p>
         </div>
     </div>
 
     <?php if ($flashMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
+        <div role="alert" style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
             ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
             : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
             <?php echo htmlspecialchars($flashMessage); ?>
@@ -345,16 +528,16 @@ try {
         <article class="stat-card">
             <div class="stat-icon">◷</div>
             <div class="stat-info">
-                <h3>Pending Requests</h3>
+                <h3>Pending / Active</h3>
                 <div class="stat-number" id="pendingRequests">0</div>
             </div>
         </article>
 
         <article class="stat-card">
-            <div class="stat-icon">✓</div>
+            <div class="stat-icon">⚑</div>
             <div class="stat-info">
-                <h3>Approved Requests</h3>
-                <div class="stat-number" id="approvedRequests">0</div>
+                <h3>For Proof Verification</h3>
+                <div class="stat-number" id="verificationRequests">0</div>
             </div>
         </article>
 
@@ -374,7 +557,7 @@ try {
             <div>
                 <h3>Submitted Assistance Requests</h3>
                 <p class="panel-description">
-                    View request details and manage the status of each application.
+                    Click <strong>View &amp; Edit</strong> to inspect request details, assign multiple users, and review completion proof.
                 </p>
             </div>
         </div>
@@ -386,7 +569,7 @@ try {
                 <input
                     type="search"
                     id="searchInput"
-                    placeholder="Search request ID, name, or assistance type..."
+                    placeholder="Search request ID, applicant, assigned user, or type..."
                     oninput="renderRequests()"
                 >
             </div>
@@ -406,8 +589,9 @@ try {
                 <option value="Pending">Pending</option>
                 <option value="Approved">Approved</option>
                 <option value="In Progress">In Progress</option>
-                <option value="Rejected">Rejected</option>
+                <option value="For Verification">For Verification (Proof Submitted)</option>
                 <option value="Completed">Completed</option>
+                <option value="Rejected">Rejected</option>
             </select>
 
         </div>
@@ -419,7 +603,8 @@ try {
                         <th>Request ID</th>
                         <th>Applicant</th>
                         <th>Assistance Type</th>
-                        <th>Date Submitted</th>
+                        <th>Assigned Users</th>
+                        <th>Completion Flag</th>
                         <th>Status</th>
                         <th>Actions</th>
                     </tr>
@@ -446,18 +631,19 @@ try {
 
 </div>
 
-<!-- REQUEST DETAILS MODAL -->
+<!-- COMBINED VIEW & EDIT REQUEST MODAL -->
 <div class="modal-backdrop" id="requestModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
 
     <div class="modal">
 
         <div class="modal-header">
-            <h3 id="modalTitle">Request Details</h3>
+            <h3 id="modalTitle">View &amp; Edit Assistance Request</h3>
             <button class="close-btn" type="button" onclick="closeModal()" aria-label="Close">
                 &times;
             </button>
         </div>
 
+        <!-- READ-ONLY REQUEST DETAILS -->
         <div class="detail-grid">
 
             <div class="detail-item">
@@ -512,27 +698,52 @@ try {
 
         </div>
 
+        <!-- COMPLETION FLAG & USER PROOF REVIEW BOX -->
+        <div class="proof-box" id="proofReviewSection">
+            <div class="proof-header">
+                <strong>Completion Flag &amp; Submitted Proof</strong>
+                <span class="pill" id="detailCompletionFlag">Still Pending</span>
+            </div>
+            <p class="proof-meta" id="detailSubmittedBy">No completion proof submitted yet by assigned user.</p>
+            <div class="proof-notes" id="detailCompletionNotes" hidden></div>
+            <div class="proof-media" id="detailProofPreview" hidden></div>
+        </div>
+
+        <!-- ADMIN EDIT FORM: ASSIGN MULTIPLE USERS, REVIEW PROOF & UPDATE STATUS -->
         <form id="updateRequestForm" method="POST" action="assistance_requests.php" onsubmit="return confirmSaveProgress();">
             <input type="hidden" name="form_action" value="update_request">
             <input type="hidden" name="request_id" id="modalRequestDbId" value="">
 
             <div class="form-group">
-                <label for="progressStatus">Update Request Status</label>
+                <label for="userAssignSearch">Assign Community Users (Multiple Allowed)</label>
+                <input
+                    type="search"
+                    id="userAssignSearch"
+                    placeholder="Filter active users by name or skills..."
+                    oninput="filterAssignableUsers()"
+                >
+                <div class="assign-checklist" id="assignableUsersList" role="group" aria-label="Select users to assign"></div>
+                <small class="field-hint" id="assignedCountHint">0 users selected</small>
+            </div>
+
+            <div class="form-group">
+                <label for="progressStatus">Request Status &amp; Completion Verification</label>
                 <select id="progressStatus" name="status">
-                    <option value="Pending">Pending</option>
-                    <option value="Approved">Approved</option>
-                    <option value="In Progress">In Progress</option>
+                    <option value="Pending">Pending (Awaiting Review)</option>
+                    <option value="Approved">Approved (Ready for Assignment)</option>
+                    <option value="In Progress">In Progress (Still Pending Completion)</option>
+                    <option value="For Verification">For Verification (Proof Under Review)</option>
+                    <option value="Completed">Completed (Verified Done)</option>
                     <option value="Rejected">Rejected</option>
-                    <option value="Completed">Completed</option>
                 </select>
             </div>
 
             <div class="form-group">
-                <label for="adminNote">Administrator's Note / Progress Update</label>
+                <label for="adminNote">Administrator's Note / Verification Remarks</label>
                 <textarea
                     id="adminNote"
                     name="admin_remarks"
-                    placeholder="Enter remarks or progress updates..."
+                    placeholder="Enter assignment instructions, verification feedback, or progress updates..."
                 ></textarea>
             </div>
 
@@ -542,7 +753,7 @@ try {
                 </button>
 
                 <button class="btn" type="submit">
-                    Save Update
+                    Save Changes
                 </button>
             </div>
         </form>
@@ -552,8 +763,9 @@ try {
 
 <script>
     window.SERVER_REQUESTS = <?php echo json_encode($requestsList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+    window.ASSIGNABLE_USERS = <?php echo json_encode($assignableUsersList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 </script>
-<script src="assistance_requests.js"></script>
+<script src="assistance_requests.js?v=2"></script>
 
 </body>
 </html>

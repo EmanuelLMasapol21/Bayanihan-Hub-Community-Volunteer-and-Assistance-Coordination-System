@@ -16,7 +16,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $errorMessage = 'Please enter a valid email address.';
     } else {
         try {
-            $stmt = $conn->prepare("SELECT id, first_name, last_name, email, status FROM users WHERE email = ? LIMIT 1");
+            $stmt = $conn->prepare("SELECT id, first_name, email, status FROM users WHERE email = ? LIMIT 1");
             if ($stmt) {
                 $stmt->bind_param("s", $emailInput);
                 $stmt->execute();
@@ -25,8 +25,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                 if (!$user) {
                     $errorMessage = 'No Bayanihan Hub account was found with that email address.';
-                } elseif (strtolower((string)$user['status']) !== 'active') {
-                    $errorMessage = 'This account is currently ' . htmlspecialchars($user['status']) . '. Please contact the administrator.';
+                } elseif (strtolower(trim((string)$user['status'])) !== 'active') {
+                    // Keep plain text here; HTML output escapes it once below
+                    $errorMessage = 'This account is currently ' . trim((string)$user['status']) . '. Please contact the administrator.';
                 } else {
                     $userId    = (int)$user['id'];
                     $otpCode   = str_pad((string)random_int(0, 999999), 6, '0', STR_PAD_LEFT);
@@ -42,8 +43,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $emailSent = sendEmailOtp($user['email'], $user['first_name'], $otpCode);
 
                         if ($emailSent) {
+                            session_regenerate_id(true);
                             $_SESSION['reset_user_id'] = $userId;
                             $_SESSION['reset_email']   = $user['email'];
+                            $_SESSION['otp_attempts']  = 0;
 
                             // Log password reset request in activity_logs
                             try {
@@ -61,16 +64,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             header("Location: Password_Verification/verify_otp.php");
                             exit;
                         } else {
-                            $errorMessage = 'Unable to send the verification email right now. Please check your internet connection or SMTP settings.';
+                            // Clear unused token if email delivery failed
+                            $clearStmt = $conn->prepare("UPDATE users SET reset_token = NULL, reset_expires = NULL WHERE id = ?");
+                            if ($clearStmt) {
+                                $clearStmt->bind_param("i", $userId);
+                                $clearStmt->execute();
+                                $clearStmt->close();
+                            }
+                            $errorMessage = 'Unable to send the verification email right now. Please try again later.';
                         }
                     } else {
-                        $errorMessage = 'Unable to generate a verification code right now. Please try again.';
                         $updStmt->close();
+                        $errorMessage = 'Unable to generate a verification code right now. Please try again.';
                     }
                 }
             }
         } catch (Throwable $e) {
-            $errorMessage = 'Database error while processing your request. Please try again.';
+            $errorMessage = 'Unable to process your request right now. Please try again.';
         }
     }
 }
@@ -124,12 +134,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </p>
 
                 <?php if ($errorMessage !== ''): ?>
-                    <div style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
+                    <div class="message error" role="alert" aria-live="polite" style="display:block; padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
                         <?php echo htmlspecialchars($errorMessage); ?>
                     </div>
                 <?php endif; ?>
 
-                <form action="forgot_password.php" method="POST">
+                <form id="forgotForm" action="forgot_password.php" method="POST">
                     <div class="form-group">
                         <label for="email">Registered Email Address</label>
 
@@ -149,7 +159,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                     </div>
 
-                    <button class="primary-button" type="submit">
+                    <button class="primary-button" id="submitBtn" type="submit">
                         CONTINUE
                     </button>
                 </form>
@@ -177,5 +187,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     </footer>
 
 </div>
+<script>
+document.getElementById('forgotForm')?.addEventListener('submit', function () {
+    const btn = document.getElementById('submitBtn');
+    if (btn) {
+        btn.disabled = true;
+        btn.textContent = 'SENDING CODE...';
+    }
+});
+</script>
 </body>
 </html>

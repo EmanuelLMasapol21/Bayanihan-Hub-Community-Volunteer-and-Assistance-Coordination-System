@@ -19,66 +19,79 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $newPassword     = $_POST['password'] ?? '';
     $confirmPassword = $_POST['confirm_password'] ?? '';
 
-    if (strlen($newPassword) < 8) {
-        $errorMessage = 'New password must be at least 8 characters long.';
+    if (!preg_match('/^(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}$/', $newPassword)) {
+        $errorMessage = 'New password must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character.';
     } elseif ($newPassword !== $confirmPassword) {
         $errorMessage = 'New Password and Confirm New Password do not match.';
     } else {
         try {
-            $hashedPassword = password_hash($newPassword, PASSWORD_DEFAULT);
+            // Check that the new password is not the same as the current password
+            $currStmt = $conn->prepare("SELECT password FROM users WHERE id = ? LIMIT 1");
+            $currStmt->bind_param("i", $resetUserId);
+            $currStmt->execute();
+            $currUser = $currStmt->get_result()->fetch_assoc();
+            $currStmt->close();
 
-            // Update password and clear reset_token / reset_expires so the code cannot be reused
-            $updStmt = $conn->prepare(
-                "UPDATE users
-                 SET password = ?, reset_token = NULL, reset_expires = NULL
-                 WHERE id = ?"
-            );
-            $updStmt->bind_param("si", $hashedPassword, $resetUserId);
-
-            if ($updStmt->execute()) {
-                $updStmt->close();
-
-                // Record password reset in activity_logs
-                try {
-                    $logStmt = $conn->prepare(
-                        "INSERT INTO activity_logs (user_id, module, action, details)
-                         VALUES (?, 'Account & Security', 'Password reset completed', ?)"
-                    );
-                    if ($logStmt) {
-                        $details = "Reset account password via OTP recovery ({$resetEmail})";
-                        $logStmt->bind_param("is", $resetUserId, $details);
-                        $logStmt->execute();
-                        $logStmt->close();
-                    }
-                } catch (Throwable $e) {
-                    // Ignore if activity_logs query fails
-                }
-
-                // Send password change confirmation email via PHPMailer
-                sendBulkNotificationEmails(
-                    $conn,
-                    [$resetUserId],
-                    'Account Security Alert',
-                    'Your Bayanihan Hub Password Was Changed',
-                    'Your Bayanihan Hub account password was successfully reset on ' . date('M d, Y \a\t h:i A') . '. If you did not make this change, please contact a system administrator immediately.'
-                );
-
-                // Clear recovery session variables
-                unset(
-                    $_SESSION['reset_user_id'],
-                    $_SESSION['reset_email'],
-                    $_SESSION['reset_otp_demo'],
-                    $_SESSION['reset_verified']
-                );
-
-                header("Location: password_reset_success.php");
-                exit;
+            if ($currUser && password_verify($newPassword, $currUser['password'])) {
+                $errorMessage = 'Please choose a new password that is different from your current password.';
             } else {
-                $errorMessage = 'Unable to update your password right now. Please try again.';
-                $updStmt->close();
+                $hashedPassword = password_hash($newPassword, PASSWORD_DEFAULT);
+
+                // Update password and clear reset_token / reset_expires so the code cannot be reused
+                $updStmt = $conn->prepare(
+                    "UPDATE users
+                     SET password = ?, reset_token = NULL, reset_expires = NULL
+                     WHERE id = ?"
+                );
+                $updStmt->bind_param("si", $hashedPassword, $resetUserId);
+
+                if ($updStmt->execute()) {
+                    $updStmt->close();
+
+                    // Record password reset in activity_logs
+                    try {
+                        $logStmt = $conn->prepare(
+                            "INSERT INTO activity_logs (user_id, module, action, details)
+                             VALUES (?, 'Account & Security', 'Password reset completed', ?)"
+                        );
+                        if ($logStmt) {
+                            $details = "Reset account password via OTP recovery ({$resetEmail})";
+                            $logStmt->bind_param("is", $resetUserId, $details);
+                            $logStmt->execute();
+                            $logStmt->close();
+                        }
+                    } catch (Throwable $e) {
+                        // Ignore if activity_logs query fails
+                    }
+
+                    // Send password change confirmation email via PHPMailer
+                    sendBulkNotificationEmails(
+                        $conn,
+                        [$resetUserId],
+                        'Account Security Alert',
+                        'Your Bayanihan Hub Password Was Changed',
+                        'Your Bayanihan Hub account password was successfully reset on ' . date('M d, Y \a\t h:i A') . '. If you did not make this change, please contact a system administrator immediately.'
+                    );
+
+                    // Clear recovery session variables and regenerate session ID
+                    unset(
+                        $_SESSION['reset_user_id'],
+                        $_SESSION['reset_email'],
+                        $_SESSION['reset_otp_demo'],
+                        $_SESSION['reset_verified'],
+                        $_SESSION['otp_attempts']
+                    );
+                    session_regenerate_id(true);
+
+                    header("Location: password_reset_success.php");
+                    exit;
+                } else {
+                    $errorMessage = 'Unable to update your password right now. Please try again.';
+                    $updStmt->close();
+                }
             }
         } catch (Throwable $e) {
-            $errorMessage = 'Database error while resetting password. Please try again.';
+            $errorMessage = 'Unable to reset password right now. Please try again.';
         }
     }
 }
@@ -143,7 +156,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 </p>
 
                 <?php if ($errorMessage !== ''): ?>
-                    <div style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
+                    <div role="alert" aria-live="polite" style="padding:10px 14px; margin-bottom:14px; border-radius:6px; background:#fdecea; border-left:4px solid #c62828; color:#b71c1c; font-size:14px;">
                         <?php echo htmlspecialchars($errorMessage); ?>
                     </div>
                 <?php endif; ?>
@@ -159,8 +172,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 type="password"
                                 id="password"
                                 name="password"
-                                placeholder="Enter new password"
+                                placeholder="Create a strong new password"
                                 minlength="8"
+                                pattern="(?=.*[a-z])(?=.*[A-Z])(?=.*\d)(?=.*[\W_]).{8,}"
+                                title="Must be at least 8 characters and include an uppercase letter, a lowercase letter, a number, and a special character."
                                 autocomplete="new-password"
                                 required
                             >
@@ -171,7 +186,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
 
                         <div class="hint">
-                            Use at least 8 characters.
+                            Must be at least 8 characters with uppercase, lowercase, number, and symbol (e.g., <code>Bayanihan@2026</code>).
                         </div>
                     </div>
 
@@ -198,7 +213,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         </div>
                     </div>
 
-                    <button class="primary-button" type="submit">
+                    <button class="primary-button" id="resetBtn" type="submit">
                         RESET PASSWORD
                     </button>
 

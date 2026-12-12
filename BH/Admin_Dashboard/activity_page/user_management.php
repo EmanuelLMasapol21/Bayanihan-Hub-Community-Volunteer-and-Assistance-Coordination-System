@@ -50,29 +50,26 @@ function notifyAccountChange($conn, $userId, $title, $message) {
     }
 }
 
-// 2. HANDLE CREATE, UPDATE, PROMOTE, AND DELETE ACTIONS
+// 2. HANDLE RESTRICTED UPDATE ACTION ONLY (SKILLS, AVAILABILITY & ACCOUNT STATUS)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $formAction = $_POST['form_action'] ?? '';
 
-    if ($formAction === 'create_user' || $formAction === 'update_user') {
+    if ($formAction === 'update_user_restricted') {
         $editUserId   = (int)($_POST['user_id'] ?? 0);
-        $firstName    = trim($_POST['first_name'] ?? '');
-        $middleName   = trim($_POST['middle_name'] ?? '');
-        $lastName     = trim($_POST['last_name'] ?? '');
-        $email        = strtolower(trim($_POST['email'] ?? ''));
-        $phone        = trim($_POST['phone'] ?? '');
-        $birthDate    = trim($_POST['birth_date'] ?? '');
-        $gender       = trim($_POST['gender'] ?? 'Prefer not to say');
-        $address      = trim($_POST['address'] ?? '');
         $skills       = trim($_POST['skills'] ?? '');
         $availability = trim($_POST['availability'] ?? 'Flexible');
-        $accountType  = trim($_POST['account_type'] ?? 'Resident');
         $statusInput  = strtolower(trim($_POST['status'] ?? 'active'));
-        $rawPassword  = $_POST['password'] ?? '';
 
-        $allowedTypes = ['Resident', 'Volunteer', 'Both', 'Admin'];
-        if (!in_array($accountType, $allowedTypes, true)) {
-            $accountType = 'Resident';
+        $allowedAvailability = [
+            'Flexible',
+            'Weekdays',
+            'Weekends',
+            'Weekdays and Weekends',
+            'As Needed',
+            'Unavailable'
+        ];
+        if (!in_array($availability, $allowedAvailability, true)) {
+            $availability = 'Flexible';
         }
 
         $allowedStatuses = ['active', 'inactive', 'suspended'];
@@ -80,272 +77,81 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $statusInput = 'active';
         }
 
-        $role = ($accountType === 'Admin') ? 'admin' : 'user';
-
-        if ($birthDate === '') {
-            $birthDate = '2000-01-01';
-        }
-        if ($gender === '') {
-            $gender = 'Prefer not to say';
-        }
-
-        if ($firstName === '' || $lastName === '' || $email === '') {
-            $flashMessage = 'First name, last name, and email address are required.';
+        if ($editUserId <= 0) {
+            $flashMessage = 'Invalid user record selected.';
             $flashType = 'error';
-        } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-            $flashMessage = 'Please enter a valid email address.';
-            $flashType = 'error';
-        } elseif ($formAction === 'update_user' && $editUserId === $currentAdminId && ($role !== 'admin' || $statusInput !== 'active')) {
-            $flashMessage = 'You cannot remove your own Admin role or deactivate your own account.';
+        } elseif ($editUserId === $currentAdminId && $statusInput !== 'active') {
+            $flashMessage = 'You cannot deactivate or suspend your own currently logged-in Admin account.';
             $flashType = 'error';
         } else {
-            // Check duplicate email
-            if ($formAction === 'create_user') {
-                $dupStmt = $conn->prepare("SELECT id FROM users WHERE email = ? LIMIT 1");
-                $dupStmt->bind_param("s", $email);
-            } else {
-                $dupStmt = $conn->prepare("SELECT id FROM users WHERE email = ? AND id != ? LIMIT 1");
-                $dupStmt->bind_param("si", $email, $editUserId);
-            }
-            $dupStmt->execute();
-            $dupRes = $dupStmt->get_result();
-            $isDuplicate = ($dupRes && $dupRes->num_rows > 0);
-            $dupStmt->close();
+            // Verify user exists and fetch previous status for notification check
+            $prevStmt = $conn->prepare("SELECT first_name, middle_name, last_name, status FROM users WHERE id = ? LIMIT 1");
+            $prevStmt->bind_param("i", $editUserId);
+            $prevStmt->execute();
+            $targetUser = $prevStmt->get_result()->fetch_assoc();
+            $prevStmt->close();
 
-            if ($isDuplicate) {
-                $flashMessage = 'That email address is already registered to another account.';
+            if (!$targetUser) {
+                $flashMessage = 'User account not found.';
                 $flashType = 'error';
-            } elseif ($formAction === 'create_user') {
-                if (strlen($rawPassword) < 8) {
-                    $flashMessage = 'Password must be at least 8 characters when creating a new user.';
-                    $flashType = 'error';
-                } else {
-                    $hashedPassword = password_hash($rawPassword, PASSWORD_DEFAULT);
-                    $skillsVal = ($skills !== '') ? $skills : null;
+            } else {
+                $prevStatus = strtolower(trim((string)($targetUser['status'] ?? '')));
+                $skillsVal = ($skills !== '') ? $skills : null;
 
-                    $insStmt = $conn->prepare(
-                        "INSERT INTO users (first_name, middle_name, last_name, birth_date, gender, phone, email, address, account_type, role, status, password, skills, availability)
-                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-                    );
-                    $insStmt->bind_param(
-                        "ssssssssssssss",
-                        $firstName,
-                        $middleName,
-                        $lastName,
-                        $birthDate,
-                        $gender,
-                        $phone,
-                        $email,
-                        $address,
-                        $accountType,
-                        $role,
-                        $statusInput,
-                        $hashedPassword,
-                        $skillsVal,
-                        $availability
-                    );
+                // Strictly update ONLY skills, availability, and status
+                $updStmt = $conn->prepare(
+                    "UPDATE users
+                     SET skills = ?, availability = ?, status = ?
+                     WHERE id = ?"
+                );
+                $updStmt->bind_param("sssi", $skillsVal, $availability, $statusInput, $editUserId);
 
-                    if ($insStmt->execute()) {
-                        $newUserId = (int)$conn->insert_id;
-                        $insStmt->close();
+                if ($updStmt->execute()) {
+                    $updStmt->close();
+                    $fullName = trim(implode(' ', array_filter([
+                        $targetUser['first_name'] ?? '',
+                        $targetUser['middle_name'] ?? '',
+                        $targetUser['last_name'] ?? ''
+                    ])));
 
-                        $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName])));
+                    $emailed = 0;
+                    if ($prevStatus !== $statusInput) {
                         $statusLabel = ucfirst($statusInput);
                         $emailed = notifyAccountChange(
                             $conn,
-                            $newUserId,
-                            'Welcome to Bayanihan Hub',
-                            "Your Bayanihan Hub account has been created by an administrator.\n\nAccount Type: {$accountType}\nStatus: {$statusLabel}\n\nYou can now sign in using your registered email address ({$email})."
-                        );
-
-                        recordAdminUserLog($conn, $currentAdminId, 'Created user account', "Created {$accountType} account for {$fullName} ({$email})");
-                        header("Location: user_management.php?msg=created&emailed=" . $emailed);
-                        exit;
-                    } else {
-                        $flashMessage = 'Failed to create user account. Please check your database fields.';
-                        $flashType = 'error';
-                        $insStmt->close();
-                    }
-                }
-            } else {
-                // Fetch previous account_type & status so we only notify if access changed
-                $prevType = '';
-                $prevStatus = '';
-                $prevStmt = $conn->prepare("SELECT account_type, status FROM users WHERE id = ? LIMIT 1");
-                if ($prevStmt) {
-                    $prevStmt->bind_param("i", $editUserId);
-                    $prevStmt->execute();
-                    if ($pRow = $prevStmt->get_result()->fetch_assoc()) {
-                        $prevType = trim((string)($pRow['account_type'] ?? ''));
-                        $prevStatus = strtolower(trim((string)($pRow['status'] ?? '')));
-                    }
-                    $prevStmt->close();
-                }
-
-                if ($rawPassword !== '' && strlen($rawPassword) < 8) {
-                    $flashMessage = 'New password must be at least 8 characters long.';
-                    $flashType = 'error';
-                } else {
-                    $skillsVal = ($skills !== '') ? $skills : null;
-
-                    if ($rawPassword !== '') {
-                        $hashedPassword = password_hash($rawPassword, PASSWORD_DEFAULT);
-                        $updStmt = $conn->prepare(
-                            "UPDATE users 
-                             SET first_name = ?, middle_name = ?, last_name = ?, birth_date = ?, gender = ?, phone = ?, email = ?, address = ?, account_type = ?, role = ?, status = ?, skills = ?, availability = ?, password = ?
-                             WHERE id = ?"
-                        );
-                        $updStmt->bind_param(
-                            "ssssssssssssssi",
-                            $firstName,
-                            $middleName,
-                            $lastName,
-                            $birthDate,
-                            $gender,
-                            $phone,
-                            $email,
-                            $address,
-                            $accountType,
-                            $role,
-                            $statusInput,
-                            $skillsVal,
-                            $availability,
-                            $hashedPassword,
-                            $editUserId
-                        );
-                    } else {
-                        $updStmt = $conn->prepare(
-                            "UPDATE users 
-                             SET first_name = ?, middle_name = ?, last_name = ?, birth_date = ?, gender = ?, phone = ?, email = ?, address = ?, account_type = ?, role = ?, status = ?, skills = ?, availability = ?
-                             WHERE id = ?"
-                        );
-                        $updStmt->bind_param(
-                            "sssssssssssssi",
-                            $firstName,
-                            $middleName,
-                            $lastName,
-                            $birthDate,
-                            $gender,
-                            $phone,
-                            $email,
-                            $address,
-                            $accountType,
-                            $role,
-                            $statusInput,
-                            $skillsVal,
-                            $availability,
-                            $editUserId
+                            $editUserId,
+                            'Account Status Updated',
+                            "An administrator updated your Bayanihan Hub account status.\n\nAccount Status: {$statusLabel}"
                         );
                     }
 
-                    if ($updStmt->execute()) {
-                        $updStmt->close();
-                        $fullName = trim(implode(' ', array_filter([$firstName, $middleName, $lastName])));
-                        if ($editUserId === $currentAdminId) {
-                            $_SESSION['user_name'] = $fullName;
-                            $_SESSION['user_email'] = $email;
-                        }
-
-                        $emailed = 0;
-                        if ($prevType !== $accountType || $prevStatus !== $statusInput) {
-                            $statusLabel = ucfirst($statusInput);
-                            $emailed = notifyAccountChange(
-                                $conn,
-                                $editUserId,
-                                'Account Status & Role Updated',
-                                "An administrator updated your Bayanihan Hub account settings.\n\nAccount Type: {$accountType}\nAccount Status: {$statusLabel}"
-                            );
-                        }
-
-                        recordAdminUserLog($conn, $currentAdminId, 'Updated user account', "Updated account for {$fullName} ({$accountType} / " . ucfirst($statusInput) . ")");
-                        header("Location: user_management.php?msg=updated&emailed=" . $emailed);
-                        exit;
-                    } else {
-                        $flashMessage = 'Unable to update user details right now.';
-                        $flashType = 'error';
-                        $updStmt->close();
-                    }
-                }
-            }
-        }
-    } elseif ($formAction === 'promote_admin') {
-        $targetId = (int)($_POST['user_id'] ?? 0);
-        if ($targetId > 0) {
-            $infoStmt = $conn->prepare("SELECT first_name, last_name, email FROM users WHERE id = ? LIMIT 1");
-            $infoStmt->bind_param("i", $targetId);
-            $infoStmt->execute();
-            $targetRow = $infoStmt->get_result()->fetch_assoc();
-            $infoStmt->close();
-
-            if ($targetRow) {
-                $promStmt = $conn->prepare("UPDATE users SET account_type = 'Admin', role = 'admin', status = 'active' WHERE id = ?");
-                $promStmt->bind_param("i", $targetId);
-                if ($promStmt->execute()) {
-                    $promStmt->close();
-                    $targetName = trim($targetRow['first_name'] . ' ' . $targetRow['last_name']);
-                    $emailed = notifyAccountChange(
+                    recordAdminUserLog(
                         $conn,
-                        $targetId,
-                        'Promoted to System Administrator',
-                        "Your Bayanihan Hub account has been promoted to System Admin. You now have access to the Admin Dashboard."
+                        $currentAdminId,
+                        'Updated user status & skills',
+                        "Updated skills/availability/status for {$fullName} (Status: " . ucfirst($statusInput) . ")"
                     );
-
-                    recordAdminUserLog($conn, $currentAdminId, 'Promoted user to Admin', "Promoted {$targetName} ({$targetRow['email']}) to System Admin");
-                    header("Location: user_management.php?msg=promoted&emailed=" . $emailed);
+                    header("Location: user_management.php?msg=updated&emailed=" . $emailed);
                     exit;
+                } else {
+                    $flashMessage = 'Unable to update user details right now.';
+                    $flashType = 'error';
+                    $updStmt->close();
                 }
-                $promStmt->close();
             }
         }
-    } elseif ($formAction === 'delete_user') {
-        $targetId = (int)($_POST['user_id'] ?? 0);
-        if ($targetId === $currentAdminId) {
-            $flashMessage = 'You cannot delete your own currently logged-in Admin account.';
-            $flashType = 'error';
-        } elseif ($targetId > 0) {
-            $infoStmt = $conn->prepare("SELECT first_name, last_name, email FROM users WHERE id = ? LIMIT 1");
-            $infoStmt->bind_param("i", $targetId);
-            $infoStmt->execute();
-            $targetRow = $infoStmt->get_result()->fetch_assoc();
-            $infoStmt->close();
-
-            $delStmt = $conn->prepare("DELETE FROM users WHERE id = ?");
-            $delStmt->bind_param("i", $targetId);
-            if ($delStmt->execute()) {
-                $targetName = $targetRow ? trim($targetRow['first_name'] . ' ' . $targetRow['last_name']) : "ID #{$targetId}";
-                recordAdminUserLog($conn, $currentAdminId, 'Deleted user account', "Deleted user account: {$targetName}");
-                header("Location: user_management.php?msg=deleted");
-                exit;
-            } else {
-                $flashMessage = 'Failed to delete user account.';
-                $flashType = 'error';
-            }
-            $delStmt->close();
-        }
+    } else {
+        $flashMessage = 'Action not permitted.';
+        $flashType = 'error';
     }
 }
 
-if (isset($_GET['msg'])) {
+if (isset($_GET['msg']) && $_GET['msg'] === 'updated') {
     $emailedFlag = (int)($_GET['emailed'] ?? 0);
-    if ($_GET['msg'] === 'created') {
-        $flashMessage = $emailedFlag > 0
-            ? 'New user account created and welcome email sent!'
-            : 'New user account has been created and saved to the database.';
-        $flashType = 'success';
-    } elseif ($_GET['msg'] === 'updated') {
-        $flashMessage = $emailedFlag > 0
-            ? 'User account updated and email notification sent!'
-            : 'User account details and role have been updated.';
-        $flashType = 'success';
-    } elseif ($_GET['msg'] === 'promoted') {
-        $flashMessage = $emailedFlag > 0
-            ? 'User has been promoted to Admin and notified via email!'
-            : 'User has been promoted to Admin and can now access the Admin Dashboard.';
-        $flashType = 'success';
-    } elseif ($_GET['msg'] === 'deleted') {
-        $flashMessage = 'User account has been permanently deleted.';
-        $flashType = 'success';
-    }
+    $flashMessage = $emailedFlag > 0
+        ? 'User skills, availability, and status updated — email notification sent!'
+        : 'User skills, availability, and account status have been updated.';
+    $flashType = 'success';
 }
 
 // 3. FETCH PARTICIPATION COUNTS IF activity_participants TABLE EXISTS
@@ -382,10 +188,7 @@ if ($usersRes) {
     while ($row = $usersRes->fetch_assoc()) {
         $uid = (int)$row['id'];
         $isAdmin = (strtolower(trim($row['role'])) === 'admin' || strtolower(trim($row['account_type'])) === 'admin');
-        $displayAccountType = $isAdmin ? 'Admin' : ucfirst(strtolower(trim($row['account_type'] ?: 'Resident')));
-        if (!in_array($displayAccountType, ['Resident', 'Volunteer', 'Both', 'Admin'], true)) {
-            $displayAccountType = 'Resident';
-        }
+        $displayRole = $isAdmin ? 'Admin' : 'User';
 
         $statusLabel = ucfirst(strtolower(trim($row['status'] ?: 'active')));
         if (!in_array($statusLabel, ['Active', 'Inactive', 'Suspended'], true)) {
@@ -401,10 +204,10 @@ if ($usersRes) {
             $participationLabel = 'Participating';
         } elseif ($completedCount > 0) {
             $participationLabel = 'Completed Activity';
-        } elseif (in_array($displayAccountType, ['Volunteer', 'Both'], true)) {
+        } elseif ($statusLabel === 'Active') {
             $participationLabel = 'Available for Assignment';
         } else {
-            $participationLabel = 'Not Yet Participating';
+            $participationLabel = 'Not Participating';
         }
 
         $usersList[] = [
@@ -420,7 +223,7 @@ if ($usersRes) {
             'address'       => $row['address'] ?? '',
             'skills'        => $row['skills'] ?? '',
             'availability'  => $row['availability'] ?? 'Flexible',
-            'accountType'   => $displayAccountType,
+            'accountType'   => $displayRole,
             'role'          => $isAdmin ? 'admin' : 'user',
             'status'        => $statusLabel,
             'participation' => $participationLabel,
@@ -430,6 +233,7 @@ if ($usersRes) {
     }
 }
 ?>
+
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -480,13 +284,12 @@ if ($usersRes) {
     <div class="page-heading">
         <div>
             <h2>User Management</h2>
-            <p>View and manage resident, volunteer, and administrator accounts, including personal details, roles, skills, and account status.</p>
+            <p>View registered community accounts and update user skills, availability, and account status.</p>
         </div>
-        <button class="btn" type="button" onclick="openAddModal()">＋ Add User / Admin</button>
     </div>
 
     <?php if ($flashMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
+        <div role="alert" style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
             ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
             : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
             <?php echo htmlspecialchars($flashMessage); ?>
@@ -496,21 +299,22 @@ if ($usersRes) {
     <section class="stats" aria-label="User statistics">
         <article class="stat-card"><div class="stat-icon">♙</div><div class="stat-info"><h3>Total Accounts</h3><div class="stat-number" id="totalUsers">0</div></div></article>
         <article class="stat-card"><div class="stat-icon">✓</div><div class="stat-info"><h3>Active Accounts</h3><div class="stat-number" id="activeUsers">0</div></div></article>
-        <article class="stat-card"><div class="stat-icon">✚</div><div class="stat-info"><h3>Volunteers</h3><div class="stat-number" id="volunteerUsers">0</div></div></article>
+        <article class="stat-card"><div class="stat-icon">✚</div><div class="stat-info"><h3>Community Users</h3><div class="stat-number" id="regularUsers">0</div></div></article>
         <article class="stat-card"><div class="stat-icon">◷</div><div class="stat-info"><h3>Active Participation</h3><div class="stat-number" id="participatingUsers">0</div></div></article>
     </section>
 
     <section class="panel">
         <div class="panel-top">
-            <div><h3>Registered Accounts</h3><p class="panel-description">Promote users to Admin, update account types, or manage account access directly in the database.</p></div>
+            <div>
+                <h3>Registered Accounts</h3>
+                <p class="panel-description">View account records or update skills, availability, and account access status.</p>
+            </div>
         </div>
         <div class="toolbar">
             <div class="search-wrap"><span class="search-icon">⌕</span><input type="search" id="searchInput" placeholder="Search name, email, or user ID..." oninput="renderUsers()"></div>
-            <select id="roleFilter" onchange="renderUsers()" aria-label="Filter by account type">
-                <option value="">All Account Types</option>
-                <option value="Resident">Resident</option>
-                <option value="Volunteer">Volunteer</option>
-                <option value="Both">Both (Resident &amp; Volunteer)</option>
+            <select id="roleFilter" onchange="renderUsers()" aria-label="Filter by role">
+                <option value="">All Roles</option>
+                <option value="User">User</option>
                 <option value="Admin">Admin</option>
             </select>
             <select id="statusFilter" onchange="renderUsers()" aria-label="Filter by status">
@@ -522,10 +326,22 @@ if ($usersRes) {
         </div>
         <div class="table-scroll">
             <table>
-                <thead><tr><th>User ID</th><th>Name / Email</th><th>Contact Number</th><th>Account Type</th><th>Volunteer Skills</th><th>Availability</th><th>Participation</th><th>Account Status</th><th>Actions</th></tr></thead>
+                <thead>
+                    <tr>
+                        <th>User ID</th>
+                        <th>Name / Email</th>
+                        <th>Contact Number</th>
+                        <th>Role</th>
+                        <th>Skills</th>
+                        <th>Availability</th>
+                        <th>Participation</th>
+                        <th>Account Status</th>
+                        <th>Actions</th>
+                    </tr>
+                </thead>
                 <tbody id="userTableBody"></tbody>
             </table>
-            <div class="empty-state" id="emptyState" hidden>No user records found. Add a user or change your search filters.</div>
+            <div class="empty-state" id="emptyState" hidden>No user records found. Try changing your search filters.</div>
         </div>
     </section>
 </main>
@@ -538,32 +354,56 @@ if ($usersRes) {
 </footer>
 </div>
 
-<!-- ADD / EDIT USER MODAL -->
+<!-- RESTRICTED EDIT MODAL (SKILLS, AVAILABILITY & ACCOUNT STATUS ONLY) -->
 <div class="modal-backdrop" id="userModal" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal">
-        <div class="modal-header"><h3 id="modalTitle">Add User</h3><button class="close-btn" type="button" onclick="closeModal()" aria-label="Close">&times;</button></div>
+        <div class="modal-header">
+            <h3 id="modalTitle">Edit User Status &amp; Skills</h3>
+            <button class="close-btn" type="button" onclick="closeModal()" aria-label="Close">&times;</button>
+        </div>
+
         <form id="userForm" method="POST" action="user_management.php">
-            <input type="hidden" name="form_action" id="formAction" value="create_user">
+            <input type="hidden" name="form_action" value="update_user_restricted">
             <input type="hidden" name="user_id" id="editUserId" value="">
+
+            <!-- Read-only User Identification Header -->
+            <div id="editUserSummary" style="padding:10px 14px; margin-bottom:16px; border-radius:8px; background:#f3f8fc; border:1px solid #d9eaf4; font-size:13px; color:#123b68;">
+                <strong id="editUserName">User Name</strong><br>
+                <span id="editUserEmail" style="color:#607b9d;">user@email.com</span>
+            </div>
+
             <div class="form-grid">
-                <div class="form-group"><label for="firstName">First Name *</label><input id="firstName" name="first_name" required maxlength="100" placeholder="First name"></div>
-                <div class="form-group"><label for="middleName">Middle Name</label><input id="middleName" name="middle_name" maxlength="100" placeholder="Middle name"></div>
-                <div class="form-group"><label for="lastName">Last Name *</label><input id="lastName" name="last_name" required maxlength="100" placeholder="Last name"></div>
-                <div class="form-group"><label for="email">Email Address *</label><input id="email" name="email" type="email" required maxlength="150" placeholder="name@gmail.com"></div>
-                <div class="form-group"><label for="phone">Contact Number</label><input id="phone" name="phone" type="tel" maxlength="25" placeholder="09XXXXXXXXX"></div>
-                <div class="form-group"><label for="birthDate">Birth Date</label><input id="birthDate" name="birth_date" type="date" value="2000-01-01"></div>
-                <div class="form-group"><label for="gender">Gender</label><select id="gender" name="gender"><option value="Male">Male</option><option value="Female">Female</option><option value="Prefer not to say" selected>Prefer not to say</option></select></div>
-                <div class="form-group"><label for="accountType">Account Type / Role *</label><select id="accountType" name="account_type" required><option value="Resident">Resident</option><option value="Volunteer">Volunteer</option><option value="Both">Both (Resident &amp; Volunteer)</option><option value="Admin">Admin (System Administrator)</option></select></div>
-                <div class="form-group full"><label for="address">Complete Address</label><input id="address" name="address" maxlength="255" placeholder="House number, street, barangay, municipality"></div>
-                <div class="form-group full"><label for="skills">Volunteer Skills</label><input id="skills" name="skills" maxlength="255" placeholder="e.g. First aid, teaching, organizing, driving"></div>
-                <div class="form-group"><label for="availability">Availability</label><select id="availability" name="availability"><option value="Flexible">Flexible</option><option value="Weekdays">Weekdays</option><option value="Weekends">Weekends</option><option value="Weekdays and Weekends">Weekdays and Weekends</option><option value="As Needed">As Needed</option><option value="Unavailable">Unavailable</option></select></div>
-                <div class="form-group"><label for="status">Account Status *</label><select id="status" name="status" required><option value="active">Active</option><option value="inactive">Inactive</option><option value="suspended">Suspended</option></select></div>
                 <div class="form-group full">
-                    <label for="password" id="passwordLabel">Password *</label>
-                    <input id="password" name="password" type="password" minlength="8" placeholder="Minimum 8 characters">
+                    <label for="skills">Skills</label>
+                    <input id="skills" name="skills" maxlength="255" placeholder="e.g. First aid, teaching, organizing, driving">
+                </div>
+
+                <div class="form-group">
+                    <label for="availability">Availability</label>
+                    <select id="availability" name="availability">
+                        <option value="Flexible">Flexible</option>
+                        <option value="Weekdays">Weekdays</option>
+                        <option value="Weekends">Weekends</option>
+                        <option value="Weekdays and Weekends">Weekdays and Weekends</option>
+                        <option value="As Needed">As Needed</option>
+                        <option value="Unavailable">Unavailable</option>
+                    </select>
+                </div>
+
+                <div class="form-group">
+                    <label for="status">Account Status <span class="required">*</span></label>
+                    <select id="status" name="status" required>
+                        <option value="active">Active</option>
+                        <option value="inactive">Inactive</option>
+                        <option value="suspended">Suspended</option>
+                    </select>
                 </div>
             </div>
-            <div class="form-actions"><button class="btn btn-light" type="button" onclick="closeModal()">Cancel</button><button class="btn" type="submit">Save User</button></div>
+
+            <div class="form-actions">
+                <button class="btn btn-light" type="button" onclick="closeModal()">Cancel</button>
+                <button class="btn" type="submit">Save Changes</button>
+            </div>
         </form>
     </div>
 </div>
@@ -571,28 +411,20 @@ if ($usersRes) {
 <!-- VIEW DETAILS MODAL -->
 <div class="modal-backdrop" id="detailsModal" role="dialog" aria-modal="true" aria-labelledby="detailsTitle">
     <div class="modal">
-        <div class="modal-header"><h3 id="detailsTitle">User Details</h3><button class="close-btn" type="button" onclick="closeDetails()" aria-label="Close">&times;</button></div>
+        <div class="modal-header">
+            <h3 id="detailsTitle">User Details</h3>
+            <button class="close-btn" type="button" onclick="closeDetails()" aria-label="Close">&times;</button>
+        </div>
         <div class="detail-grid" id="userDetails"></div>
-        <div class="form-actions"><button class="btn btn-light" type="button" onclick="closeDetails()">Close</button></div>
+        <div class="form-actions">
+            <button class="btn btn-light" type="button" onclick="closeDetails()">Close</button>
+        </div>
     </div>
 </div>
-
-<!-- HIDDEN FORMS FOR PROMOTE / DELETE -->
-<form id="promoteForm" method="POST" action="user_management.php" style="display:none;">
-    <input type="hidden" name="form_action" value="promote_admin">
-    <input type="hidden" name="user_id" id="promoteUserId" value="">
-</form>
-
-<form id="deleteForm" method="POST" action="user_management.php" style="display:none;">
-    <input type="hidden" name="form_action" value="delete_user">
-    <input type="hidden" name="user_id" id="deleteUserId" value="">
-</form>
 
 <script>
 window.SERVER_USERS = <?php echo json_encode($usersList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
 </script>
-<script src="user_management.js"></script>
-</body>
-</html>
+<script src="user_management.js?v=2"></script>
 </body>
 </html>

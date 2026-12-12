@@ -36,6 +36,36 @@ function recordActivityModuleLog($conn, $adminId, $action, $details) {
     }
 }
 
+function isValidCalendarDate($dateStr) {
+    if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $dateStr)) {
+        return false;
+    }
+    $dt = DateTime::createFromFormat('Y-m-d', $dateStr);
+    return $dt && $dt->format('Y-m-d') === $dateStr;
+}
+
+function sendActivityUserAlert($conn, array $userIds, $notifType, $title, $message) {
+    $cleanIds = array_values(array_unique(array_filter(array_map('intval', $userIds), fn($id) => $id > 0)));
+    if (empty($cleanIds)) return 0;
+
+    try {
+        $notifStmt = $conn->prepare(
+            "INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at)
+             VALUES (?, ?, ?, 'Both', ?, 0, NOW())"
+        );
+        if ($notifStmt) {
+            foreach ($cleanIds as $uid) {
+                $notifStmt->bind_param("isss", $uid, $title, $notifType, $message);
+                $notifStmt->execute();
+            }
+            $notifStmt->close();
+        }
+        return sendBulkNotificationEmails($conn, $cleanIds, $notifType, $title, $message);
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
+
 // 2. ENSURE activity_participants TABLE EXISTS & status ENUM SUPPORTS 'Planned'
 try {
     $conn->query("
@@ -61,17 +91,17 @@ try {
     // Continue safely if schema is already compatible
 }
 
-// 3. HANDLE CREATE, UPDATE, AND DELETE ACTIVITY ACTIONS
+// 3. HANDLE CREATE & UPDATE ACTIVITY ACTIONS
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $formAction = $_POST['form_action'] ?? '';
 
     if ($formAction === 'create_activity' || $formAction === 'update_activity') {
         $editActivityId = (int)($_POST['activity_id'] ?? 0);
-        $title          = trim($_POST['title'] ?? '');
+        $title          = trim(preg_replace('/\s+/', ' ', $_POST['title'] ?? ''));
         $category       = trim($_POST['category'] ?? 'Community Service');
         $activityDate   = trim($_POST['activity_date'] ?? '');
         $startTimeRaw   = trim($_POST['start_time'] ?? '');
-        $location       = trim($_POST['location'] ?? '');
+        $location       = trim(preg_replace('/\s+/', ' ', $_POST['location'] ?? ''));
         $description    = trim($_POST['description'] ?? '');
         $status         = trim($_POST['status'] ?? 'Planned');
         $volunteerIds   = $_POST['volunteer_ids'] ?? [];
@@ -91,8 +121,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $category = 'Community Service';
         }
 
+        $todayStr   = date('Y-m-d');
+        $maxDateStr = date('Y-m-d', strtotime('+5 years'));
+
+        // Fetch original activity details when updating to detect schedule/status changes
+        $existingActivity = null;
+        $existingDate = '';
+        if ($formAction === 'update_activity' && $editActivityId > 0) {
+            $dStmt = $conn->prepare("SELECT title, activity_date, start_time, location, status FROM activities WHERE id = ? LIMIT 1");
+            if ($dStmt) {
+                $dStmt->bind_param("i", $editActivityId);
+                $dStmt->execute();
+                if ($dRow = $dStmt->get_result()->fetch_assoc()) {
+                    $existingActivity = $dRow;
+                    $existingDate = trim((string)($dRow['activity_date'] ?? ''));
+                }
+                $dStmt->close();
+            }
+        }
+
         if ($title === '' || $activityDate === '' || $startTimeRaw === '' || $location === '' || $description === '') {
-            $flashMessage = 'Please complete all required activity fields (Title, Date, Time, Location, and Description).';
+            $flashMessage = 'Please complete all required activity fields without blank spaces.';
+            $flashType = 'error';
+        } elseif (!isValidCalendarDate($activityDate) || $activityDate > $maxDateStr) {
+            $flashMessage = "Please enter a valid calendar date no later than {$maxDateStr}.";
+            $flashType = 'error';
+        } elseif (($formAction === 'create_activity' || $activityDate !== $existingDate) && $activityDate < $todayStr) {
+            $flashMessage = "Activity date cannot be in the past or a historical date. Please select {$todayStr} or later.";
+            $flashType = 'error';
+        } elseif (!preg_match('/^\d{2}:\d{2}(:\d{2})?$/', $startTimeRaw)) {
+            $flashMessage = 'Please enter a valid start time.';
             $flashType = 'error';
         } else {
             $startTime   = strlen($startTimeRaw) === 5 ? $startTimeRaw . ':00' : $startTimeRaw;
@@ -130,30 +188,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
                         if (!empty($cleanVolIds)) {
                             $partStmt = $conn->prepare("INSERT IGNORE INTO activity_participants (activity_id, user_id, status) VALUES (?, ?, 'Joined')");
-                            $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at) VALUES (?, ?, 'Volunteer Assignment', 'Both', ?, 0, NOW())");
-                            $formattedDate = date('M d, Y', strtotime($activityDate));
-                            $formattedTime = date('h:i A', strtotime($startTime));
-                            $notifTitle = "New Volunteer Assignment: " . $title;
-                            $notifMsg   = "You have been assigned to \"{$title}\" ({$category}) on {$formattedDate} at {$formattedTime}, located at {$location}.";
-
                             foreach ($cleanVolIds as $vid) {
                                 if ($partStmt) {
                                     $partStmt->bind_param("ii", $newActivityId, $vid);
                                     $partStmt->execute();
                                 }
-                                if ($notifStmt) {
-                                    $notifStmt->bind_param("iss", $vid, $notifTitle, $notifMsg);
-                                    $notifStmt->execute();
-                                }
                             }
                             if ($partStmt) $partStmt->close();
-                            if ($notifStmt) $notifStmt->close();
 
-                            // Send email notifications to all newly assigned volunteers via PHPMailer
-                            $emailedCount = sendBulkNotificationEmails(
+                            $formattedDate = date('M d, Y', strtotime($activityDate));
+                            $formattedTime = date('h:i A', strtotime($startTime));
+                            $notifTitle = "New Activity Assignment: " . $title;
+                            $notifMsg   = "You have been assigned to \"{$title}\" ({$category}) on {$formattedDate} at {$formattedTime}, located at {$location}.";
+
+                            $emailedCount = sendActivityUserAlert(
                                 $conn,
                                 $cleanVolIds,
-                                'Volunteer Assignment',
+                                'Activity Assignment',
                                 $notifTitle,
                                 $notifMsg
                             );
@@ -163,18 +214,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $conn,
                             $currentAdminId,
                             'Created community activity',
-                            "Created \"{$title}\" scheduled on {$activityDate} at {$location} with " . count($cleanVolIds) . " assigned volunteer(s)"
+                            "Created \"{$title}\" scheduled on {$activityDate} at {$location} with " . count($cleanVolIds) . " assigned user(s)"
                         );
 
                         header("Location: community_activities.php?msg=created&emailed=" . $emailedCount);
                         exit;
                     } else {
-                        $flashMessage = 'Unable to create activity: ' . $insStmt->error;
+                        $flashMessage = 'Unable to create activity right now.';
                         $flashType = 'error';
                         $insStmt->close();
                     }
                 } else {
-                    if ($editActivityId <= 0) {
+                    if ($editActivityId <= 0 || !$existingActivity) {
                         $flashMessage = 'Invalid activity selected for editing.';
                         $flashType = 'error';
                     } else {
@@ -202,7 +253,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $emailedCount = 0;
 
                             $existingVolIds = [];
-                            $existStmt = $conn->prepare("SELECT user_id FROM activity_participants WHERE activity_id = ?");
+                            $existStmt = $conn->prepare("SELECT user_id FROM activity_participants WHERE activity_id = ? AND status != 'Cancelled'");
                             if ($existStmt) {
                                 $existStmt->bind_param("i", $editActivityId);
                                 $existStmt->execute();
@@ -213,68 +264,96 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $existStmt->close();
                             }
 
-                            if (empty($cleanVolIds)) {
-                                $delPart = $conn->prepare("DELETE FROM activity_participants WHERE activity_id = ?");
-                                if ($delPart) {
-                                    $delPart->bind_param("i", $editActivityId);
-                                    $delPart->execute();
-                                    $delPart->close();
-                                }
-                            } else {
-                                $toRemove = array_diff($existingVolIds, $cleanVolIds);
-                                if (!empty($toRemove)) {
-                                    $remStmt = $conn->prepare("DELETE FROM activity_participants WHERE activity_id = ? AND user_id = ?");
-                                    if ($remStmt) {
-                                        foreach ($toRemove as $remUid) {
-                                            $remStmt->bind_param("ii", $editActivityId, $remUid);
-                                            $remStmt->execute();
-                                        }
-                                        $remStmt->close();
+                            // 1. Handle removed users
+                            $toRemove = array_values(array_diff($existingVolIds, $cleanVolIds));
+                            if (!empty($toRemove)) {
+                                $remStmt = $conn->prepare("DELETE FROM activity_participants WHERE activity_id = ? AND user_id = ?");
+                                if ($remStmt) {
+                                    foreach ($toRemove as $remUid) {
+                                        $remStmt->bind_param("ii", $editActivityId, $remUid);
+                                        $remStmt->execute();
                                     }
+                                    $remStmt->close();
                                 }
 
-                                $partStmt = $conn->prepare("INSERT IGNORE INTO activity_participants (activity_id, user_id, status) VALUES (?, ?, ?)");
-                                $notifStmt = $conn->prepare("INSERT INTO notifications (user_id, title, notification_type, delivery_method, message, is_read, created_at) VALUES (?, ?, 'Volunteer Assignment', 'Both', ?, 0, NOW())");
-                                $partStatus = ($status === 'Completed') ? 'Completed' : 'Joined';
-                                $formattedDate = date('M d, Y', strtotime($activityDate));
-                                $formattedTime = date('h:i A', strtotime($startTime));
-                                $notifTitle = "Volunteer Assignment: " . $title;
-                                $notifMsg   = "You have been assigned to \"{$title}\" ({$category}) on {$formattedDate} at {$formattedTime}, located at {$location}.";
+                                $emailedCount += sendActivityUserAlert(
+                                    $conn,
+                                    $toRemove,
+                                    'Activity Assignment',
+                                    "Activity Assignment Removed: {$title}",
+                                    "Your assignment to \"{$title}\" has been removed by an administrator."
+                                );
+                            }
 
-                                $newlyAssignedIds = [];
+                            // 2. Sync remaining & newly assigned users
+                            $formattedDate = date('M d, Y', strtotime($activityDate));
+                            $formattedTime = date('h:i A', strtotime($startTime));
+
+                            if (!empty($cleanVolIds)) {
+                                $partStmt = $conn->prepare("INSERT IGNORE INTO activity_participants (activity_id, user_id, status) VALUES (?, ?, ?)");
+                                $partStatus = ($status === 'Completed') ? 'Completed' : (($status === 'Cancelled') ? 'Cancelled' : 'Joined');
+
                                 foreach ($cleanVolIds as $vid) {
                                     if ($partStmt) {
                                         $partStmt->bind_param("iis", $editActivityId, $vid, $partStatus);
                                         $partStmt->execute();
                                     }
-                                    if (!in_array($vid, $existingVolIds, true)) {
-                                        $newlyAssignedIds[] = $vid;
-                                        if ($notifStmt) {
-                                            $notifStmt->bind_param("iss", $vid, $notifTitle, $notifMsg);
-                                            $notifStmt->execute();
-                                        }
-                                    }
                                 }
                                 if ($partStmt) $partStmt->close();
-                                if ($notifStmt) $notifStmt->close();
 
-                                // Send email notifications only to newly added volunteers via PHPMailer
+                                // Notify newly assigned users
+                                $newlyAssignedIds = array_values(array_diff($cleanVolIds, $existingVolIds));
                                 if (!empty($newlyAssignedIds)) {
-                                    $emailedCount = sendBulkNotificationEmails(
+                                    $notifTitle = "Activity Assignment: " . $title;
+                                    $notifMsg   = "You have been assigned to \"{$title}\" ({$category}) on {$formattedDate} at {$formattedTime}, located at {$location}.";
+                                    $emailedCount += sendActivityUserAlert(
                                         $conn,
                                         $newlyAssignedIds,
-                                        'Volunteer Assignment',
+                                        'Activity Assignment',
                                         $notifTitle,
                                         $notifMsg
                                     );
                                 }
 
-                                if ($status === 'Completed') {
-                                    $syncDone = $conn->prepare("UPDATE activity_participants SET status = 'Completed' WHERE activity_id = ? AND status = 'Joined'");
-                                    if ($syncDone) {
-                                        $syncDone->bind_param("i", $editActivityId);
-                                        $syncDone->execute();
-                                        $syncDone->close();
+                                // Notify already-assigned users if schedule, location, or status changed
+                                $retainedIds = array_values(array_intersect($cleanVolIds, $existingVolIds));
+                                $oldTime = substr((string)($existingActivity['start_time'] ?? ''), 0, 5);
+                                $newTime = substr($startTime, 0, 5);
+                                $oldStatus = trim((string)($existingActivity['status'] ?? ''));
+                                if ($oldStatus === 'Upcoming') $oldStatus = 'Planned';
+
+                                $scheduleChanged = (
+                                    $activityDate !== trim((string)($existingActivity['activity_date'] ?? '')) ||
+                                    $newTime !== $oldTime ||
+                                    $location !== trim((string)($existingActivity['location'] ?? ''))
+                                );
+                                $statusChanged = ($status !== $oldStatus);
+
+                                if (!empty($retainedIds) && ($scheduleChanged || $statusChanged)) {
+                                    $alertType  = $scheduleChanged ? 'Schedule Change' : 'Activity Assignment';
+                                    $alertTitle = $scheduleChanged
+                                        ? "Activity Schedule Updated: {$title}"
+                                        : "Activity Status Updated ({$status}): {$title}";
+                                    $alertMsg   = "The community activity \"{$title}\" ({$category}) has been updated.\n"
+                                        . "Status: {$status}\n"
+                                        . "Schedule: {$formattedDate} at {$formattedTime}\n"
+                                        . "Location: {$location}";
+
+                                    $emailedCount += sendActivityUserAlert(
+                                        $conn,
+                                        $retainedIds,
+                                        $alertType,
+                                        $alertTitle,
+                                        $alertMsg
+                                    );
+                                }
+
+                                if ($status === 'Completed' || $status === 'Cancelled') {
+                                    $syncPartStatus = $conn->prepare("UPDATE activity_participants SET status = ? WHERE activity_id = ? AND status = 'Joined'");
+                                    if ($syncPartStatus) {
+                                        $syncPartStatus->bind_param("si", $status, $editActivityId);
+                                        $syncPartStatus->execute();
+                                        $syncPartStatus->close();
                                     }
                                 }
                             }
@@ -283,57 +362,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 $conn,
                                 $currentAdminId,
                                 'Updated community activity',
-                                "Updated \"{$title}\" ({$status}) with " . count($cleanVolIds) . " assigned volunteer(s)"
+                                "Updated \"{$title}\" ({$status}) with " . count($cleanVolIds) . " assigned user(s)"
                             );
 
                             header("Location: community_activities.php?msg=updated&emailed=" . $emailedCount);
                             exit;
                         } else {
-                            $flashMessage = 'Unable to update activity: ' . $updStmt->error;
+                            $flashMessage = 'Unable to update activity right now.';
                             $flashType = 'error';
                             $updStmt->close();
                         }
                     }
                 }
             } catch (Throwable $e) {
-                $flashMessage = 'Database error: ' . $e->getMessage();
+                $flashMessage = 'Database error while saving activity.';
                 $flashType = 'error';
             }
         }
-    } elseif ($formAction === 'delete_activity') {
-        $deleteId = (int)($_POST['activity_id'] ?? 0);
-        if ($deleteId > 0) {
-            try {
-                $titleText = "Activity #{$deleteId}";
-                $tStmt = $conn->prepare("SELECT title FROM activities WHERE id = ? LIMIT 1");
-                if ($tStmt) {
-                    $tStmt->bind_param("i", $deleteId);
-                    $tStmt->execute();
-                    if ($tRow = $tStmt->get_result()->fetch_assoc()) {
-                        $titleText = $tRow['title'];
-                    }
-                    $tStmt->close();
-                }
-
-                $delStmt = $conn->prepare("DELETE FROM activities WHERE id = ?");
-                $delStmt->bind_param("i", $deleteId);
-                if ($delStmt->execute()) {
-                    $delStmt->close();
-                    recordActivityModuleLog(
-                        $conn,
-                        $currentAdminId,
-                        'Deleted community activity',
-                        "Deleted activity: \"{$titleText}\""
-                    );
-                    header("Location: community_activities.php?msg=deleted");
-                    exit;
-                }
-                $delStmt->close();
-            } catch (Throwable $e) {
-                $flashMessage = 'Unable to delete activity record.';
-                $flashType = 'error';
-            }
-        }
+    } else {
+        $flashMessage = 'Action not permitted.';
+        $flashType = 'error';
     }
 }
 
@@ -341,28 +389,25 @@ if (isset($_GET['msg'])) {
     $emailedFlag = (int)($_GET['emailed'] ?? 0);
     if ($_GET['msg'] === 'created') {
         $flashMessage = $emailedFlag > 0
-            ? "New community activity created and {$emailedFlag} assigned volunteer(s) notified via email!"
+            ? "New community activity created and {$emailedFlag} assigned user(s) notified via email!"
             : 'New community activity created and saved to the database!';
         $flashType = 'success';
     } elseif ($_GET['msg'] === 'updated') {
         $flashMessage = $emailedFlag > 0
-            ? "Community activity updated and {$emailedFlag} newly assigned volunteer(s) notified via email!"
-            : 'Community activity and volunteer assignments have been updated.';
-        $flashType = 'success';
-    } elseif ($_GET['msg'] === 'deleted') {
-        $flashMessage = 'Community activity has been permanently deleted.';
+            ? "Community activity updated and {$emailedFlag} newly assigned user(s) notified via email!"
+            : 'Community activity and user assignments have been updated.';
         $flashType = 'success';
     }
 }
 
-// 4. FETCH ACTIVE VOLUNTEERS / USERS FOR ASSIGNMENT DROPDOWN
+// 4. FETCH ACTIVE COMMUNITY USERS FOR MULTI-USER ASSIGNMENT CHECKLIST
 $availableVolunteers = [];
 try {
     $volRes = $conn->query(
-        "SELECT id, first_name, middle_name, last_name, account_type, skills
+        "SELECT id, first_name, middle_name, last_name, skills, availability
          FROM users
-         WHERE role = 'user' AND status = 'active'
-         ORDER BY FIELD(account_type, 'Volunteer', 'Both', 'Resident'), first_name ASC, last_name ASC"
+         WHERE LOWER(role) != 'admin' AND LOWER(account_type) != 'admin' AND LOWER(status) = 'active'
+         ORDER BY first_name ASC, last_name ASC"
     );
     if ($volRes) {
         while ($row = $volRes->fetch_assoc()) {
@@ -372,10 +417,10 @@ try {
                 $row['last_name'] ?? ''
             ])));
             $availableVolunteers[] = [
-                'id'          => (int)$row['id'],
-                'name'        => $fullName !== '' ? $fullName : 'User #' . (int)$row['id'],
-                'accountType' => $row['account_type'] ?? 'Volunteer',
-                'skills'      => trim($row['skills'] ?? '')
+                'id'           => (int)$row['id'],
+                'name'         => $fullName !== '' ? $fullName : 'User #' . (int)$row['id'],
+                'skills'       => trim((string)($row['skills'] ?? '')),
+                'availability' => trim((string)($row['availability'] ?? 'Flexible'))
             ];
         }
     }
@@ -383,7 +428,7 @@ try {
     $availableVolunteers = [];
 }
 
-// 5. FETCH ASSIGNED VOLUNTEERS PER ACTIVITY
+// 5. FETCH ASSIGNED USERS PER ACTIVITY
 $assignedMap = [];
 try {
     $partSql = "SELECT ap.activity_id, ap.user_id, u.first_name, u.middle_name, u.last_name
@@ -456,7 +501,7 @@ try {
         }
     }
 } catch (Throwable $e) {
-    $activitiesList = [];
+    $activitiesList = [];   
 }
 ?>
 <!DOCTYPE html>
@@ -465,7 +510,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Community Activities and Assignments | Bayanihan Hub</title>
-<link rel="stylesheet" href="community_activities.css">
+<link rel="stylesheet" href="community_activities.css?v=2">
 </head>
 
 <body>
@@ -564,8 +609,8 @@ try {
         <div>
             <h2>Community Activities and Assignments</h2>
             <p>
-                Create community activities, set schedules and locations,
-                assign volunteers, and manage community tasks.
+                Create community activities, set valid upcoming schedules and locations,
+                assign multiple users, and manage community tasks.
             </p>
         </div>
 
@@ -575,7 +620,7 @@ try {
     </div>
 
     <?php if ($flashMessage !== ''): ?>
-        <div style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
+        <div role="alert" style="padding:12px 16px; border-radius:8px; margin-bottom:16px; <?php echo $flashType === 'success'
             ? 'background:#e8f6ee; border-left:4px solid #2e7d32; color:#1b5e20;'
             : 'background:#fdecea; border-left:4px solid #c62828; color:#b71c1c;'; ?>">
             <?php echo htmlspecialchars($flashMessage); ?>
@@ -624,7 +669,7 @@ try {
             <div>
                 <h3>Community Activities</h3>
                 <p class="panel-description">
-                    View and manage scheduled activities and volunteer assignments.
+                    Click <strong>View &amp; Edit</strong> to inspect activity details, update schedules, or assign multiple users.
                 </p>
             </div>
         </div>
@@ -636,7 +681,7 @@ try {
                 <input
                     type="search"
                     id="searchInput"
-                    placeholder="Search activity, location, or volunteer..."
+                    placeholder="Search activity, location, or assigned user..."
                     oninput="renderActivities()"
                 >
             </div>
@@ -658,7 +703,7 @@ try {
                         <th>Activity</th>
                         <th>Schedule</th>
                         <th>Location</th>
-                        <th>Assigned Volunteers</th>
+                        <th>Assigned Users</th>
                         <th>Status</th>
                         <th>Actions</th>
                     </tr>
@@ -685,7 +730,7 @@ try {
 
 </div>
 
-<!-- ADD / EDIT ACTIVITY MODAL -->
+<!-- CREATE / VIEW & EDIT ACTIVITY MODAL -->
 <div class="modal-backdrop" id="activityFormModal" role="dialog" aria-modal="true" aria-labelledby="formModalTitle">
     <div class="modal">
 
@@ -709,6 +754,8 @@ try {
                         id="activityTitle"
                         name="title"
                         placeholder="Enter activity name"
+                        pattern=".*\S+.*"
+                        title="Activity name cannot be blank spaces only."
                         required
                         maxlength="150"
                     >
@@ -716,7 +763,15 @@ try {
 
                 <div class="form-group">
                     <label for="activityDate">Activity Date *</label>
-                    <input type="date" id="activityDate" name="activity_date" required>
+                    <input
+                        type="date"
+                        id="activityDate"
+                        name="activity_date"
+                        min="<?php echo date('Y-m-d'); ?>"
+                        max="<?php echo date('Y-m-d', strtotime('+5 years')); ?>"
+                        required
+                    >
+                    <span class="help-text">Must be today or an upcoming date.</span>
                 </div>
 
                 <div class="form-group">
@@ -731,6 +786,8 @@ try {
                         id="activityLocation"
                         name="location"
                         placeholder="Enter activity location"
+                        pattern=".*\S+.*"
+                        title="Location cannot be blank spaces only."
                         required
                         maxlength="255"
                     >
@@ -747,28 +804,44 @@ try {
                 </div>
 
                 <div class="form-group full">
-                    <label for="volunteerSelect">Assign Volunteers</label>
-                    <select id="volunteerSelect" name="volunteer_ids[]" multiple>
+                    <label for="volunteerSearchInput">Assign Users (Multiple Allowed)</label>
+                    <input
+                        type="search"
+                        id="volunteerSearchInput"
+                        placeholder="Filter active users by name or skills..."
+                        oninput="filterVolunteerCheckboxes()"
+                    >
+                    <div class="assign-checklist" id="volunteerChecklist" role="group" aria-label="Assign users to activity">
                         <?php if (empty($availableVolunteers)): ?>
-                            <option value="" disabled>No active volunteers or residents registered yet</option>
+                            <div style="padding:8px; color:#7188a3; font-size:11px;">No active community users registered yet.</div>
                         <?php else: ?>
                             <?php foreach ($availableVolunteers as $vol): ?>
-                                <option value="<?php echo (int)$vol['id']; ?>">
-                                    <?php
-                                        $label = $vol['name'] . ' (' . $vol['accountType'] . ')';
-                                        if ($vol['skills'] !== '') {
-                                            $label .= ' — ' . $vol['skills'];
-                                        }
-                                        echo htmlspecialchars($label);
-                                    ?>
-                                </option>
+                                <?php
+                                    $vId = (int)$vol['id'];
+                                    $vName = $vol['name'] ?? 'User';
+                                    $vSkills = trim((string)($vol['skills'] ?? ''));
+                                    $vAvail = trim((string)($vol['availability'] ?? 'Flexible'));
+                                    $searchBlob = strtolower($vName . ' ' . $vSkills . ' ' . $vAvail);
+                                ?>
+                                <label class="assign-option" data-search="<?php echo htmlspecialchars($searchBlob); ?>">
+                                    <input
+                                        type="checkbox"
+                                        name="volunteer_ids[]"
+                                        value="<?php echo $vId; ?>"
+                                        onchange="updateSelectedVolunteerCount()"
+                                    >
+                                    <div class="assign-option-info">
+                                        <strong><?php echo htmlspecialchars($vName); ?></strong>
+                                        <small>
+                                            Skills: <?php echo htmlspecialchars($vSkills !== '' ? $vSkills : 'General Support'); ?>
+                                            &bull; <?php echo htmlspecialchars($vAvail); ?>
+                                        </small>
+                                    </div>
+                                </label>
                             <?php endforeach; ?>
                         <?php endif; ?>
-                    </select>
-                    <span class="help-text">
-                        Hold Ctrl (Windows) or Command (Mac) to select multiple volunteers.
-                        On mobile, tap the names you want to select.
-                    </span>
+                    </div>
+                    <span class="help-text" id="selectedVolunteerCount">0 users selected</span>
                 </div>
 
                 <div class="form-group">
@@ -809,88 +882,11 @@ try {
     </div>
 </div>
 
-<!-- VIEW ACTIVITY MODAL -->
-<div class="modal-backdrop" id="activityDetailsModal" role="dialog" aria-modal="true" aria-labelledby="detailsTitle">
-    <div class="modal">
-
-        <div class="modal-header">
-            <h3 id="detailsTitle">Activity Details</h3>
-            <button class="close-btn" type="button" onclick="closeDetailsModal()" aria-label="Close">
-                &times;
-            </button>
-        </div>
-
-        <div class="detail-grid">
-
-            <div class="detail-item">
-                <span class="detail-label">Activity ID</span>
-                <div class="detail-value" id="detailId"></div>
-            </div>
-
-            <div class="detail-item">
-                <span class="detail-label">Activity Status</span>
-                <div class="detail-value" id="detailStatus"></div>
-            </div>
-
-            <div class="detail-item full">
-                <span class="detail-label">Activity Name</span>
-                <div class="detail-value" id="detailTitle"></div>
-            </div>
-
-            <div class="detail-item">
-                <span class="detail-label">Date</span>
-                <div class="detail-value" id="detailDate"></div>
-            </div>
-
-            <div class="detail-item">
-                <span class="detail-label">Time</span>
-                <div class="detail-value" id="detailTime"></div>
-            </div>
-
-            <div class="detail-item full">
-                <span class="detail-label">Location</span>
-                <div class="detail-value" id="detailLocation"></div>
-            </div>
-
-            <div class="detail-item full">
-                <span class="detail-label">Description</span>
-                <div class="detail-value" id="detailDescription"></div>
-            </div>
-
-            <div class="detail-item full">
-                <span class="detail-label">Assigned Volunteers</span>
-                <div class="detail-value" id="detailVolunteers"></div>
-            </div>
-
-        </div>
-
-        <div class="form-actions">
-            <button class="btn btn-light" type="button" onclick="closeDetailsModal()">
-                Close
-            </button>
-
-            <button class="btn btn-blue" type="button" onclick="editSelectedActivity()">
-                Edit Activity
-            </button>
-
-            <button class="btn btn-danger" type="button" onclick="deleteSelectedActivity()">
-                Delete Activity
-            </button>
-        </div>
-
-    </div>
-</div>
-
-<!-- HIDDEN DELETE FORM -->
-<form id="deleteActivityForm" method="POST" action="community_activities.php" style="display:none;">
-    <input type="hidden" name="form_action" value="delete_activity">
-    <input type="hidden" name="activity_id" id="deleteActivityId" value="">
-</form>
-
 <script>
 window.SERVER_ACTIVITIES = <?php echo json_encode($activitiesList, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+window.TODAY_DATE = <?php echo json_encode(date('Y-m-d')); ?>;
 </script>
-<script src="community_activities.js"></script>
+<script src="community_activities.js?v=2"></script>
 
 </body>
 </html>

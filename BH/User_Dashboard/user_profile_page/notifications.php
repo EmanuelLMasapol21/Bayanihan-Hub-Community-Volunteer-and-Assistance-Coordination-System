@@ -3,24 +3,24 @@ session_start();
 date_default_timezone_set('Asia/Manila');
 require_once '../../db_connect.php';
 
-// 1. SECURITY & ROLE GUARD: Only 'user' (Resident, Volunteer, Both) can access this page
-if (!isset($_SESSION['user_id']) || !isset($_SESSION['user_role'])) {
+// 1. SECURITY & ROLE GUARD: Only non-admin community users can access this page
+$sessionRole = $_SESSION['user_role'] ?? ($_SESSION['role'] ?? '');
+if (!isset($_SESSION['user_id']) || $sessionRole === '') {
     header("Location: ../../Login_Register/login.php");
     exit;
 }
 
-if ($_SESSION['user_role'] === 'admin') {
+if (strtolower(trim((string)$sessionRole)) === 'admin') {
     header("Location: ../../Admin_Dashboard/dashboard_profile/admindashboard.php");
     exit;
 }
 
 $userId = (int)$_SESSION['user_id'];
-$userName = $_SESSION['user_name'] ?? 'Registered User';
-$accountType = $_SESSION['account_type'] ?? 'Community Member';
+$userName = $_SESSION['user_name'] ?? 'Community User';
 
 // 2. FETCH LATEST USER PROFILE INFO FOR HEADER
 try {
-    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name, account_type FROM users WHERE id = ? LIMIT 1");
+    $userStmt = $conn->prepare("SELECT first_name, middle_name, last_name FROM users WHERE id = ? LIMIT 1");
     if ($userStmt) {
         $userStmt->bind_param("i", $userId);
         $userStmt->execute();
@@ -35,10 +35,6 @@ try {
                 $userName = $fullName;
                 $_SESSION['user_name'] = $userName;
             }
-            if (!empty($uRow['account_type'])) {
-                $accountType = $uRow['account_type'];
-                $_SESSION['account_type'] = $accountType;
-            }
         }
         $userStmt->close();
     }
@@ -46,9 +42,10 @@ try {
     // Keep session defaults if query fails
 }
 
+$headerRoleLabel = 'Community User';
 $userInitial = mb_strtoupper(mb_substr(trim($userName), 0, 1, 'UTF-8'), 'UTF-8') ?: 'U';
 
-// 3. HANDLE MARK AS READ / MARK ALL AS READ ACTIONS
+// 3. HANDLE MARK AS READ / MARK ALL AS READ / DELETE ACTIONS
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $formAction = $_POST['form_action'] ?? '';
 
@@ -81,6 +78,22 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         header("Location: notifications.php");
         exit;
+    } elseif ($formAction === 'delete_notification') {
+        $notifId = (int)($_POST['notification_id'] ?? 0);
+        if ($notifId > 0) {
+            try {
+                $delStmt = $conn->prepare("DELETE FROM notifications WHERE id = ? AND user_id = ?");
+                if ($delStmt) {
+                    $delStmt->bind_param("ii", $notifId, $userId);
+                    $delStmt->execute();
+                    $delStmt->close();
+                }
+            } catch (Throwable $e) {
+                // Ignore if table doesn't exist yet
+            }
+        }
+        header("Location: notifications.php");
+        exit;
     }
 }
 
@@ -101,6 +114,10 @@ function getNotificationIcon($title, $type = '') {
 
 // 4. FETCH USER NOTIFICATIONS FROM MYSQL
 $notificationsList = [];
+$totalCount = 0;
+$unreadCount = 0;
+$readCount = 0;
+
 try {
     $hasTypeCol = false;
     $colCheck = $conn->query("SHOW COLUMNS FROM notifications LIKE 'notification_type'");
@@ -123,6 +140,14 @@ try {
             $typeText  = $row['notification_type'] ?? '';
             $createdAt = $row['created_at'] ?? '';
             $ts        = $createdAt !== '' ? strtotime($createdAt) : false;
+            $isRead    = ((int)$row['is_read'] === 1);
+
+            $totalCount++;
+            if ($isRead) {
+                $readCount++;
+            } else {
+                $unreadCount++;
+            }
 
             $notificationsList[] = [
                 'id'      => (int)$row['id'],
@@ -131,7 +156,7 @@ try {
                 'message' => $row['message'] ?? '',
                 'date'    => $ts ? date('F j, Y', $ts) : '—',
                 'time'    => $ts ? date('g:i A', $ts) : '—',
-                'read'    => ((int)$row['is_read'] === 1)
+                'read'    => $isRead
             ];
         }
         $stmt->close();
@@ -146,7 +171,7 @@ try {
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Notifications | Bayanihan Hub</title>
-<link rel="stylesheet" href="notifications.css">
+<link rel="stylesheet" href="notifications.css?v=2">
 </head>
 
 <body>
@@ -165,7 +190,7 @@ try {
         <div class="avatar"><?php echo htmlspecialchars($userInitial); ?></div>
         <div>
             <strong><?php echo htmlspecialchars($userName); ?></strong>
-            <small><?php echo htmlspecialchars($accountType); ?></small>
+            <small><?php echo htmlspecialchars($headerRoleLabel); ?></small>
         </div>
     </div>
 </header>
@@ -254,19 +279,19 @@ try {
 
         <article class="summary-card">
             <span>Total Notifications</span>
-            <strong id="totalCount">0</strong>
+            <strong id="totalCount"><?php echo $totalCount; ?></strong>
             <small>All received updates</small>
         </article>
 
         <article class="summary-card">
             <span>Unread Notifications</span>
-            <strong id="unreadCount">0</strong>
+            <strong id="unreadCount"><?php echo $unreadCount; ?></strong>
             <small>Notifications that need your attention</small>
         </article>
 
         <article class="summary-card">
             <span>Read Notifications</span>
-            <strong id="readCount">0</strong>
+            <strong id="readCount"><?php echo $readCount; ?></strong>
             <small>Notifications already viewed</small>
         </article>
 
@@ -277,7 +302,7 @@ try {
 
         <div class="panel-heading">
             <h3>Recent Notifications</h3>
-            <button class="mark-all-btn" type="button" onclick="markAllAsRead()">
+            <button class="mark-all-btn" type="button" onclick="markAllAsRead()" <?php echo $unreadCount === 0 ? 'disabled style="opacity:0.55; cursor:not-allowed;"' : ''; ?>>
                 Mark All as Read
             </button>
         </div>
@@ -329,7 +354,7 @@ try {
 
 </div>
 
-<!-- HIDDEN FORMS FOR MARKING READ IN MYSQL -->
+<!-- HIDDEN FORMS FOR MARKING READ / DELETING IN MYSQL -->
 <form id="markReadForm" method="POST" action="notifications.php" style="display:none;">
     <input type="hidden" name="form_action" value="mark_read">
     <input type="hidden" name="notification_id" id="markReadIdInput" value="">
@@ -337,6 +362,11 @@ try {
 
 <form id="markAllReadForm" method="POST" action="notifications.php" style="display:none;">
     <input type="hidden" name="form_action" value="mark_all_read">
+</form>
+
+<form id="deleteNotifForm" method="POST" action="notifications.php" style="display:none;">
+    <input type="hidden" name="form_action" value="delete_notification">
+    <input type="hidden" name="notification_id" id="deleteNotifIdInput" value="">
 </form>
 
 <script>
